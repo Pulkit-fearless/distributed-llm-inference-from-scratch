@@ -1,0 +1,77 @@
+services:
+  prefill-0:
+    build: .
+    command:
+      - worker
+      - --backend=sim
+      - --pod-id=prefill-0
+      - --role=prefill
+      - --gpu=h100_sxm
+      - --revision=v1
+      - --transport=rdma
+      - --advertise-host=prefill-0
+      - --port=8001
+      - --zmq-port=5551
+      - --time-scale=0.1
+    ports:
+      - "8001:8001"
+      - "5551:5551"
+
+  decode-0:
+    build: .
+    command:
+      - worker
+      - --backend=sim
+      - --pod-id=decode-0
+      - --role=decode
+      - --gpu=h100_sxm
+      - --revision=v1
+      - --transport=rdma
+      - --advertise-host=decode-0
+      - --port=8002
+      - --zmq-port=5552
+      - --time-scale=0.1
+    ports:
+      - "8002:8002"
+      - "5552:5552"
+
+  decode-sidecar-0:
+    build: .
+    depends_on:
+      - decode-0
+    command:
+      - sidecar
+      - --decode-pod-id=decode-0
+      - --decode-url=http://decode-0:8002
+      - --port=8102
+    ports:
+      - "8102:8102"
+
+  epp:
+    build: .
+    depends_on:
+      - prefill-0
+      - decode-0
+      - decode-sidecar-0
+    command:
+      - epp
+      - --mode=pd_disagg
+      - --port=8090
+      - >-
+        --pods-json=[
+          {"pod_id":"prefill-0","url":"http://prefill-0:8001","role":"prefill","gpu_profile":"h100_sxm","model_revision":"v1","transport":"rdma","zmq_pub_endpoint":"tcp://prefill-0:5551"},
+          {"pod_id":"decode-0","url":"http://decode-0:8002","sidecar_url":"http://decode-sidecar-0:8102","role":"decode","gpu_profile":"h100_sxm","model_revision":"v1","transport":"rdma","zmq_pub_endpoint":"tcp://decode-0:5552"}
+        ]
+    ports:
+      - "8090:8090"
+
+  proxy:
+    build: .
+    depends_on:
+      - epp
+    command:
+      - proxy
+      - --epp-url=http://epp:8090
+      - --port=8080
+    ports:
+      - "8080:8080"
