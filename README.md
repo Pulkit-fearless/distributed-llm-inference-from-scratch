@@ -66,31 +66,41 @@ Plain L4/L7 load balancing (round-robin, least-connections) ignores three facts 
 
 ```mermaid
 flowchart TB
-    Client["Clients (OpenAI HTTP / SSE)"] -->|"Bearer key"| Proxy["L7 Proxy<br/>trust boundary, SSE, proxy-side TTFT/TPOT"]
-    Batch["/v1/batches processor<br/>(paused when saturated)"] --> Proxy
-    Proxy -->|"/epp/request (arrival)"| EPP
-    Proxy -.->|"/epp/response (release lease + latencies)"| EPP
+    Client["Clients<br/>(OpenAI HTTP / SSE)"] -->|"Bearer key"| Proxy["L7 Proxy<br/>trust boundary, SSE,<br/>proxy-side TTFT/TPOT"]
+    Batch["/v1/batches<br/>processor"] --> Proxy
     subgraph EPP["Endpoint Picker (EPP)"]
-        FC["Flow control<br/>saturation gate · bands → token DRR → FCFS/EDF · leases + TTL"]
-        Sched["Filter → Score → Pick<br/>+ decode-first P/D handler"]
-        KVI["Precise KV index<br/>(epoch,seq) gap detection → snapshot resync"]
-        DL["Data layer<br/>/metrics every 50 ms, staleness"]
-        Pred["Latency predictor<br/>(trains in a worker thread)"]
+        direction TB
+        FC["Flow control<br/>gate, bands, token DRR,<br/>leases + TTL"]
+        Sched["Filter, Score, Pick<br/>+ decode-first P/D handler"]
+        DL["Data layer<br/>/metrics every 50 ms"]
+        KVI["Precise KV index<br/>gap detection + resync"]
+        Pred["Latency predictor"]
+        FC -->|"admitted (lease)"| Sched
+        DL -->|"saturation signal"| FC
+        DL --> Sched
+        KVI --> Sched
+        Pred --> Sched
     end
-    FC --> Sched
-    KVI --> Sched
-    DL --> Sched
-    Pred --> Sched
-    Proxy -->|"route + x-llm-d-prefiller-host-port"| Sidecar["Decode sidecar"]
-    Proxy -->|"monolithic route"| W["Workers (sim | mlx)"]
-    Sidecar -->|"phase 1: max_tokens=1"| P["Prefill worker"]
-    Sidecar -->|"phase 2: kv_transfer_params"| D["Decode worker"]
-    P ==>|"KV transfer"| D
-    W -.->|"ZMQ KV events"| KVI
-    P -.->|"ZMQ KV events"| KVI
-    D -.->|"ZMQ KV events"| KVI
-    W -.->|"/metrics"| DL
-    EPP -.->|"pool P90 TTFT/TPOT incl. queue time"| Auto["SLO autoscaler (KEDA law)"]
+    subgraph Pool["Serving pool (sim or mlx)"]
+        direction TB
+        W["Monolithic workers"]
+        Sidecar["Decode sidecar"]
+        P["Prefill worker"]
+        D["Decode worker"]
+        Sidecar -->|"phase 1: max_tokens=1"| P
+        Sidecar -->|"phase 2: kv_transfer_params"| D
+        P ==>|"KV transfer"| D
+    end
+    Proxy -->|"1 · /epp/request"| FC
+    Sched -->|"2 · route decision<br/>(target URL, prefiller header)"| Proxy
+    Proxy -->|"3 · monolithic route"| W
+    Proxy -->|"3 · P/D route"| Sidecar
+    Proxy -.->|"4 · /epp/response<br/>release lease"| FC
+    Proxy -.->|"4 · /epp/response<br/>latency samples"| Pred
+    Pool -.->|"ZMQ KV events"| KVI
+    Pool -.->|"/metrics"| DL
+    FC -.->|"saturation (pause)"| Batch
+    EPP -.->|"pool P90 TTFT/TPOT<br/>(proxy-measured) + queue"| Auto["SLO autoscaler<br/>(KEDA law)"]
 ```
 
 ```mermaid
