@@ -118,7 +118,7 @@ sequenceDiagram
     end
     D-->>X: SSE tokens (proxy timestamps first/last token)
     X-->>C: SSE tokens
-    X->>E: /epp/response (release lease; e2e & dispatch TTFT, TPOT)
+    X->>E: /epp/response (release lease, e2e & dispatch TTFT, TPOT)
 ```
 
 ---
