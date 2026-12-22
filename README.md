@@ -19,7 +19,7 @@ Traditional HTTP load balancers (round-robin, least-connections) fail catastroph
 
 ## System Architecture
 
-### Control Plane, Serving Plane & Day-2 Operations
+### Control Plane, Serving Plane & Scaling/Rollouts
 
 ```mermaid
 flowchart TB
@@ -47,7 +47,7 @@ flowchart TB
         end
     end
 
-    subgraph Day2["Day-2 Operations"]
+    subgraph Lifecycle["Scaling & Rollouts"]
         Auto["SLO-Aware Autoscaler<br/>(P90 TTFT/TPOT • C=2.0 • 45s MA)"]
         Rollout["DisaggregatedSet Controller<br/>(Lockstep v1/v2 Rollout Screener)"]
     end
@@ -140,7 +140,7 @@ Verified highlights from a local run:
 | [`03_precise_kv_and_p2p.py`](experiments/03_precise_kv_and_p2p.py) | Precise ZMQ KV index, tiering & P2P pull | Approx LRU hallucinates `1.00` ghost hit after GPU→CPU eviction; cold spillover TTFT `17.6 ms` | Multi-EPP ZMQ sync (`1.00` GPU → `0.86` CPU offload) + CPU-to-CPU P2P pull (`7.4 ms` TTFT) | **2.4× faster spillover**, exact multi-EPP sync |
 | [`04_latency_predictor_hetero.py`](experiments/04_latency_predictor_hetero.py) | Online latency predictor & heterogeneous GPUs | Naive queue-depth routes heavy prompt to idle `L40S` (`TTFT = 380.5 ms`, `TPOT = 22.3 ms`) | Online GBDT routes to busy `H100` (`TTFT = 173.5 ms`, `TPOT = 7.1 ms`) + heuristic fallback on fault | **2.2× faster TTFT**, **3.1× faster TPOT** |
 | [`05_pd_disaggregation.py`](experiments/05_pd_disaggregation.py) | P/D disaggregation, sidecar & RDMA vs. TCP | Monolithic co-location stalls Decode (`P90 TPOT = 18.07 ms`); TCP transfer `111.9 ms` | P/D + RDMA (`P90 TPOT = 8.52 ms`, KV transfer `6.6 ms`) + `DisaggDecider` skips P on short & cached prompts | **2.1× smoother TPOT**, **17× faster RDMA vs. TCP** |
-| [`06_day2_ops_autoscaling_rollout_wide_ep.py`](experiments/06_day2_ops_autoscaling_rollout_wide_ep.py) | Day-2 ops: autoscaling, rollout, batch, Wide-EP | Unclamped scaling spikes, `v1 P ↔ v2 D` mismatch, unthrottled batch | SLO autoscaler (`C=2.0`, 45s MA), **0** cross-revision violations on 50/50 canary, gated `/v1/batches` (`6/6`), Wide-EP rank routing | **Safe Day-2 scaling, rollouts & MoE routing** |
+| [`06_autoscaling_rollout_batch_wide_ep.py`](experiments/06_autoscaling_rollout_batch_wide_ep.py) | Autoscaling, lockstep rollouts, batch & Wide-EP | Unclamped scaling spikes, `v1 P ↔ v2 D` mismatch, unthrottled batch | SLO autoscaler (`C=2.0`, 45s MA), **0** cross-revision violations on 50/50 canary, gated `/v1/batches` (`6/6`), Wide-EP rank routing | **Safe scaling, rollouts & MoE routing** |
 
 ### 3. Launch a Live Local Cluster (`--backend sim`)
 
@@ -206,7 +206,7 @@ src/llmd_lite/
 ├── batch/         # OpenAI /v1/batches + saturation-gated async batch processor
 ├── cluster.py     # Local multi-server HTTP/ZMQ cluster harness
 └── cli.py         # `llmd-lite` CLI (`worker`, `sidecar`, `epp`, `proxy`, `demo`)
-experiments/       # Runnable scripts demonstrating routing, flow control, KV/P2P, predictor, P/D, Day-2 ops
+experiments/       # Runnable scripts demonstrating routing, flow control, KV/P2P, predictor, P/D, scaling & rollouts
 tests/             # Fast deterministic pytest unit + live HTTP/SSE/ZMQ integration suite
 ```
 

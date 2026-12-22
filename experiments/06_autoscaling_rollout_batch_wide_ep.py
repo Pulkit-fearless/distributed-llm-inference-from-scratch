@@ -1,6 +1,6 @@
-"""Experiment 06 (Milestone 6): Day-2 Operations — SLO Autoscaling, Lockstep Rollout, Batch & Wide-EP.
+"""Experiment 06: SLO Autoscaling, Lockstep Rollouts, Gated Batch & Wide-EP Routing.
 
-Demonstrates all four Day-2 pillars:
+Demonstrates four operational & scaling mechanisms:
 1. **SLO-Aware KEDA Autoscaler**: `s_raw = max(P90_TTFT/S_ttft, P90_TPOT/S_tpot)`, clamped at
    `C = 2.0`, smoothed over a 45-second moving average window.
 2. **`DisaggregatedSet` Lockstep Revision Rollout**: guarantees ZERO cross-revision `v1 P <-> v2 D`
@@ -207,12 +207,12 @@ def demo_wide_ep() -> None:
 
 
 async def main() -> None:
-    print("=== Experiment 06: Day-2 Operations (Autoscaling, Lockstep Rollout, Batch, Wide-EP) ===")
+    print("=== Experiment 06: Autoscaling, Lockstep Rollouts, Gated Batch & Wide-EP ===")
     demo_slo_autoscaler()
     await demo_lockstep_rollout()
     await demo_gated_batch()
     demo_wide_ep()
-    print("PASS: All 4 Day-2 operational mechanisms verified.")
+    print("PASS: All 4 scaling, rollout, batch, and Wide-EP mechanisms verified.")
 
 
 if __name__ == "__main__":
