@@ -1,4 +1,4 @@
-"""Milestone 6: SLO-Aware KEDA Autoscaler & DisaggregatedSet Lockstep Rollout."""
+"""SLO-aware autoscaling (llm-d KEDA control law) and lockstep P/D revision rollout."""
 
 from llmd_lite.autoscaler.rollout import (
     DisaggregatedSetController,
@@ -8,6 +8,7 @@ from llmd_lite.autoscaler.rollout import (
 )
 from llmd_lite.autoscaler.slo_autoscaler import (
     AutoscalerConfig,
+    LatencyRatioAutoscaler,
     ScalingDecision,
     SLOAwareAutoscaler,
 )
@@ -15,6 +16,7 @@ from llmd_lite.autoscaler.slo_autoscaler import (
 __all__ = [
     "AutoscalerConfig",
     "DisaggregatedSetController",
+    "LatencyRatioAutoscaler",
     "RevisionPair",
     "RolloutAuditRecord",
     "RolloutScreener",

@@ -1,4 +1,4 @@
-"""Milestone 6: OpenAI-compatible `/v1/batches` + Gated Async Processor.
+"""OpenAI-compatible `/v1/batches` + Gated Async Processor.
 
 First principles:
 Offline batch workloads (evals, document indexing, synthetic data) can run at 50% lower cost
@@ -54,6 +54,13 @@ class GatedBatchProcessor:
         self._jobs: dict[str, BatchJob] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self.gate_pauses = 0
+        self._client: httpx.AsyncClient | None = None
+
+    @property
+    def client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=30.0)
+        return self._client
 
     async def submit_batch(self, req: BatchCreateRequest) -> BatchJob:
         job = BatchJob(
@@ -114,30 +121,19 @@ class GatedBatchProcessor:
                     "stream": False,
                 }
                 try:
-                    async with httpx.AsyncClient(timeout=30.0) as client:
-                        resp = await client.post(
-                            f"{self.proxy_url}/v1/completions",
-                            json=payload,
-                            headers=headers,
+                    resp = await self.client.post(
+                        f"{self.proxy_url}/v1/completions", json=payload, headers=headers
+                    )
+                    if resp.status_code == 200:
+                        job.completed_requests += 1
+                        job.results.append(
+                            {"custom_id": item.custom_id, "status_code": 200, "response": resp.json()}
                         )
-                        if resp.status_code == 200:
-                            job.completed_requests += 1
-                            job.results.append(
-                                {
-                                    "custom_id": item.custom_id,
-                                    "status_code": 200,
-                                    "response": resp.json(),
-                                }
-                            )
-                        else:
-                            job.failed_requests += 1
-                            job.results.append(
-                                {
-                                    "custom_id": item.custom_id,
-                                    "status_code": resp.status_code,
-                                    "error": resp.text,
-                                }
-                            )
+                    else:
+                        job.failed_requests += 1
+                        job.results.append(
+                            {"custom_id": item.custom_id, "status_code": resp.status_code, "error": resp.text}
+                        )
                 except Exception as exc:
                     job.failed_requests += 1
                     job.results.append(
@@ -164,3 +160,6 @@ class GatedBatchProcessor:
         for task in self._tasks.values():
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None

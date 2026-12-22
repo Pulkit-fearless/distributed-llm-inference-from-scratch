@@ -1,8 +1,9 @@
 """Abstract WorkerEngine contract and shared OpenAI + Prometheus HTTP WorkerServer.
 
-Both `--backend sim` (calibrated physics simulator) and `--backend mlx` (live Apple Silicon
-Metal via mlx-lm) implement `WorkerEngine` and are served through `create_worker_app`.
-Proxy, EPP, Sidecar, Autoscaler, and Experiments interact with both identically.
+Both `--backend sim` (roofline iteration-level simulator) and `--backend mlx` (live Apple
+Silicon Metal via mlx-lm) implement `WorkerEngine` and are served through `create_worker_app`.
+Chat requests are rendered with the engine's own `PromptProcessor`, i.e. the same code path
+(and, for MLX, the same HF chat template + tokenizer) the EPP uses for prefix hashing.
 """
 
 from __future__ import annotations
@@ -19,9 +20,11 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 
+from llmd_lite.protocol.prompt import PromptProcessor
 from llmd_lite.protocol.types import (
     ChatCompletionRequest,
     CompletionRequest,
+    KVSnapshot,
     KVTransferParams,
     PodMetrics,
     PodSpec,
@@ -40,6 +43,7 @@ class TokenChunk:
     uncached_prompt_tokens: int = 0
     prefix_hit_ratio: float = 0.0
     kv_transfer_params: KVTransferParams | None = None
+    token_id: int | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -65,6 +69,7 @@ class WorkerEngine(ABC):
     """Pluggable worker backend interface (Sim or MLX)."""
 
     spec: PodSpec
+    prompt_processor: PromptProcessor
 
     @abstractmethod
     async def generate_stream(self, req: CompletionRequest) -> AsyncIterator[TokenChunk]:
@@ -93,8 +98,29 @@ class WorkerEngine(ABC):
         """Clear all GPU/CPU caches and emit AllBlocksCleared."""
 
     @abstractmethod
+    def kv_snapshot(self) -> KVSnapshot:
+        """Resident GPU/CPU block hashes + the KV-event seq they are consistent with."""
+
+    @abstractmethod
     def close(self) -> None:
         """Release ZMQ sockets or model resources."""
+
+    # Async entry points used by the HTTP app. Engines whose state lives on another thread
+    # (MLX) override these to run on that thread instead of blocking the event loop.
+    async def akv_snapshot(self) -> KVSnapshot:
+        return self.kv_snapshot()
+
+    async def ahandle_kv_pull(self, block_hashes: list[str]) -> KVPullResponse:
+        return self.handle_kv_pull(block_hashes)
+
+    async def aevict_gpu_blocks(self, count: int) -> list[str]:
+        return self.evict_gpu_blocks(count)
+
+    async def areset_cache(self) -> None:
+        self.reset_cache()
+
+    async def aclose(self) -> None:
+        self.close()
 
 
 def format_prometheus_metrics(spec: PodSpec, m: PodMetrics) -> str:
@@ -119,6 +145,9 @@ def format_prometheus_metrics(spec: PodSpec, m: PodMetrics) -> str:
         "# HELP llmd:active_tokens Active in-flight prompt + context tokens.",
         "# TYPE llmd:active_tokens gauge",
         f"llmd:active_tokens{{{labels}}} {m.active_tokens}",
+        "# HELP llmd:kv_events_seq Last KV event sequence number published.",
+        "# TYPE llmd:kv_events_seq counter",
+        f"llmd:kv_events_seq{{{labels}}} {m.kv_events_seq}",
         "# HELP llmd:avg_ttft_ms Rolling average TTFT in milliseconds.",
         "# TYPE llmd:avg_ttft_ms gauge",
         f"llmd:avg_ttft_ms{{{labels}}} {m.avg_ttft_ms:.3f}",
@@ -135,10 +164,11 @@ def format_prometheus_metrics(spec: PodSpec, m: PodMetrics) -> str:
         "# TYPE llmd:total_completed counter",
         f"llmd:total_completed{{{labels}}} {m.total_completed}",
     ]
-    for rank in m.wide_ep_ranks:
+    for rank in m.dp_ranks:
         rlabels = f'{labels},dp_rank="{rank.dp_rank}"'
-        lines.append(f"llmd:wide_ep_rank_active{{{rlabels}}} {rank.active_requests}")
-        lines.append(f"llmd:wide_ep_rank_kv_usage{{{rlabels}}} {rank.kv_cache_usage:.6f}")
+        lines.append(f"llmd:dp_rank_running{{{rlabels}}} {rank.active_requests}")
+        lines.append(f"llmd:dp_rank_waiting{{{rlabels}}} {rank.waiting_requests}")
+        lines.append(f"llmd:dp_rank_kv_usage{{{rlabels}}} {rank.kv_cache_usage:.6f}")
     return "\n".join(lines) + "\n"
 
 
@@ -168,7 +198,9 @@ def create_worker_app(engine: WorkerEngine) -> FastAPI:
 
         if req.stream:
             async def sse_gen() -> AsyncIterator[str]:
+                n_out = 0
                 async for chunk in engine.generate_stream(req):
+                    n_out += 1
                     if chat_format:
                         payload: dict[str, Any] = {
                             "id": comp_id,
@@ -206,6 +238,12 @@ def create_worker_app(engine: WorkerEngine) -> FastAPI:
                             "uncached_prompt_tokens": chunk.uncached_prompt_tokens,
                             "prefix_hit_ratio": chunk.prefix_hit_ratio,
                             **chunk.metadata,
+                        }
+                    if chunk.is_final:
+                        payload["usage"] = {
+                            "prompt_tokens": chunk.prompt_tokens,
+                            "completion_tokens": n_out,
+                            "total_tokens": chunk.prompt_tokens + n_out,
                         }
                     if chunk.kv_transfer_params is not None:
                         payload["kv_transfer_params"] = chunk.kv_transfer_params.model_dump()
@@ -286,7 +324,7 @@ def create_worker_app(engine: WorkerEngine) -> FastAPI:
     async def chat_completions(req: ChatCompletionRequest) -> Any:
         comp_req = CompletionRequest(
             model=req.model,
-            prompt=req.render_prompt(),
+            prompt=engine.prompt_processor.render_chat(req.messages),
             max_tokens=req.max_tokens,
             temperature=req.temperature,
             stream=req.stream,
@@ -295,15 +333,18 @@ def create_worker_app(engine: WorkerEngine) -> FastAPI:
             kv_transfer_params=req.kv_transfer_params,
             p2p_source_url=req.p2p_source_url,
             p2p_block_hashes=req.p2p_block_hashes,
-            target_experts=req.target_experts,
             dp_rank_hint=req.dp_rank_hint,
             request_id=req.request_id,
         )
         return await _run_completion(comp_req, chat_format=True)
 
+    @app.get("/kv/snapshot")
+    async def kv_snapshot() -> KVSnapshot:
+        return await engine.akv_snapshot()
+
     @app.post("/kv/pull")
     async def kv_pull(body: KVPullRequest) -> KVPullResponse:
-        return engine.handle_kv_pull(body.block_hashes)
+        return await engine.ahandle_kv_pull(body.block_hashes)
 
     @app.post("/kv/transfer")
     async def kv_transfer(body: KVTransferFetchRequest) -> dict[str, Any]:
@@ -314,12 +355,12 @@ def create_worker_app(engine: WorkerEngine) -> FastAPI:
 
     @app.post("/admin/evict")
     async def admin_evict(count: int = 1) -> dict[str, Any]:
-        evicted = engine.evict_gpu_blocks(count)
+        evicted = await engine.aevict_gpu_blocks(count)
         return {"pod_id": engine.spec.pod_id, "evicted": evicted}
 
     @app.post("/admin/reset")
     async def admin_reset() -> dict[str, Any]:
-        engine.reset_cache()
+        await engine.areset_cache()
         return {"pod_id": engine.spec.pod_id, "status": "reset"}
 
     return app

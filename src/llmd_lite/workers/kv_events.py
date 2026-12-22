@@ -6,6 +6,14 @@ and evictions across all vLLM/SGLang workers. Polling `/metrics` cannot tell you
 prefix hashes were evicted. ZMQ PUB on each worker fans out `BlockStored`, `BlockRemoved`,
 and `AllBlocksCleared` events to every subscribed EPP with sub-millisecond overhead and
 zero backpressure on the GPU inference loop.
+
+What PUB/SUB does NOT give you: delivery. A SUB that connects after the PUB started misses
+everything before ("slow joiner"), a full HWM drops messages silently, and an EPP restart
+starts from an empty index. So every event carries `(epoch, seq)`: `seq` is contiguous per
+publisher incarnation and `epoch` changes when the worker restarts. The indexer detects gaps
+(or a new epoch) and resyncs that pod from the worker's `/kv/snapshot` endpoint (a full
+state transfer tagged with the seq it reflects). vLLM solves the same problem differently:
+its publisher keeps a replay buffer behind an optional `replay_endpoint` ROUTER socket.
 """
 
 from __future__ import annotations
@@ -13,6 +21,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import threading
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -30,11 +40,19 @@ class ZmqKVEventPublisher:
         self._ctx = zmq.Context.instance()
         self._socket: zmq.Socket[bytes] | None = None
         self._seq = 0
+        self.epoch = uuid.uuid4().hex[:12]
         self.endpoint: str | None = None
         self._local_listeners: list[Callable[[KVEvent], Any]] = []
-
+        # ZMQ sockets are not thread-safe and the MLX engine publishes from its generation
+        # thread; the lock also makes (seq, send) atomic w.r.t. snapshots.
+        self.lock = threading.RLock()
+        self.drop_filter: Callable[[KVEvent], bool] | None = None  # fault injection in tests
         if bind_endpoint is not None:
             self.bind(bind_endpoint)
+
+    @property
+    def seq(self) -> int:
+        return self._seq
 
     def bind(self, endpoint: str = "tcp://127.0.0.1:0") -> str:
         if self._socket is not None:
@@ -53,15 +71,22 @@ class ZmqKVEventPublisher:
         self._local_listeners.append(callback)
 
     def publish(self, event: KVEvent) -> KVEvent:
-        self._seq += 1
-        event.seq = self._seq
-        event.pod_id = self.pod_id
-        if self._socket is not None:
-            payload = event.model_dump_json().encode("utf-8")
-            # Topic frame = pod_id so EPPs can subscribe to all ("") or specific pods
-            with contextlib.suppress(zmq.Again):
-                self._socket.send_multipart([self.pod_id.encode("utf-8"), payload], flags=zmq.NOBLOCK)
-        for listener in self._local_listeners:
+        with self.lock:
+            self._seq += 1
+            event.seq = self._seq
+            event.epoch = self.epoch
+            event.pod_id = self.pod_id
+            if self.drop_filter is not None and self.drop_filter(event):
+                return event  # simulated loss (HWM overflow / slow joiner)
+            if self._socket is not None:
+                payload = event.model_dump_json().encode("utf-8")
+                # Topic frame = pod_id so EPPs can subscribe to all ("") or specific pods
+                with contextlib.suppress(zmq.Again):
+                    self._socket.send_multipart(
+                        [self.pod_id.encode("utf-8"), payload], flags=zmq.NOBLOCK
+                    )
+            listeners = list(self._local_listeners)
+        for listener in listeners:
             listener(event)
         return event
 

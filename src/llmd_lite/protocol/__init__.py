@@ -1,4 +1,4 @@
-"""Shared protocol types, headers, tokenization, and chained KV block hashing."""
+"""Shared protocol types, headers, prompt processing, and chained KV block hashing."""
 
 from llmd_lite.protocol.hashing import (
     DEFAULT_BLOCK_SIZE,
@@ -6,7 +6,9 @@ from llmd_lite.protocol.hashing import (
     approx_prefix_chunks,
     compute_chained_block_hashes,
     estimate_tokens,
+    kv_namespace,
 )
+from llmd_lite.protocol.prompt import PreparedPrompt, PromptProcessor
 from llmd_lite.protocol.types import (
     HEADER_DECODE_POD,
     HEADER_FAIRNESS_ID,
@@ -18,6 +20,8 @@ from llmd_lite.protocol.types import (
     HEADER_PREFILLER_HOST_PORT,
     HEADER_REQUEST_ID,
     HEADER_SESSION_ID,
+    HEADER_SLO_TPOT_MS,
+    HEADER_SLO_TTFT_MS,
     TRUST_BOUNDARY_HEADERS,
     BatchCreateRequest,
     BatchItem,
@@ -26,12 +30,14 @@ from llmd_lite.protocol.types import (
     ChatCompletionRequest,
     ChatMessage,
     CompletionRequest,
+    DpRankState,
     ExtProcRequestArrival,
     ExtProcResponseComplete,
     ExtProcRouteDecision,
     GpuProfileName,
     KVEvent,
     KVEventType,
+    KVSnapshot,
     KVTransferParams,
     PodMetrics,
     PodRole,
@@ -41,7 +47,6 @@ from llmd_lite.protocol.types import (
     RouteAction,
     RoutingMode,
     StorageTier,
-    WideEpRankState,
 )
 
 __all__ = [
@@ -53,6 +58,7 @@ __all__ = [
     "ChatMessage",
     "CompletionRequest",
     "DEFAULT_BLOCK_SIZE",
+    "DpRankState",
     "ExtProcRequestArrival",
     "ExtProcResponseComplete",
     "ExtProcRouteDecision",
@@ -67,21 +73,26 @@ __all__ = [
     "HEADER_PREFILLER_HOST_PORT",
     "HEADER_REQUEST_ID",
     "HEADER_SESSION_ID",
+    "HEADER_SLO_TPOT_MS",
+    "HEADER_SLO_TTFT_MS",
     "KVEvent",
     "KVEventType",
+    "KVSnapshot",
     "KVTransferParams",
     "PodMetrics",
     "PodRole",
     "PodSnapshot",
     "PodSpec",
+    "PreparedPrompt",
     "PriorityBand",
+    "PromptProcessor",
     "RouteAction",
     "RoutingMode",
     "StorageTier",
     "TRUST_BOUNDARY_HEADERS",
     "Tokenizer",
-    "WideEpRankState",
     "approx_prefix_chunks",
     "compute_chained_block_hashes",
     "estimate_tokens",
+    "kv_namespace",
 ]

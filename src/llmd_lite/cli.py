@@ -12,11 +12,11 @@ import uvicorn
 
 from llmd_lite.cluster import LocalServer, find_free_port, start_sim_cluster
 from llmd_lite.epp.server import EndpointPicker, create_epp_app
+from llmd_lite.protocol.prompt import PromptProcessor
 from llmd_lite.protocol.types import GpuProfileName, PodRole, PodSpec, RoutingMode
 from llmd_lite.proxy.server import InferenceProxy, create_proxy_app
 from llmd_lite.sidecar.routing_sidecar import RoutingSidecar, create_sidecar_app
 from llmd_lite.workers.base import WorkerEngine, create_worker_app
-from llmd_lite.workers.mlx_engine import MLX_AVAILABLE, MlxWorkerEngine
 from llmd_lite.workers.sim_engine import SimWorkerEngine
 
 
@@ -33,6 +33,8 @@ def _build_worker_engine(args: argparse.Namespace) -> WorkerEngine:
     )
     zmq_bind = f"tcp://0.0.0.0:{args.zmq_port}" if args.zmq_port else "tcp://127.0.0.1:0"
     if args.backend == "mlx":
+        from llmd_lite.workers.mlx_engine import MLX_AVAILABLE, MlxWorkerEngine
+
         if not MLX_AVAILABLE:
             print(
                 "Error: --backend mlx requires optional dependencies. Run `uv sync --extra mlx`.",
@@ -49,17 +51,31 @@ def _build_worker_engine(args: argparse.Namespace) -> WorkerEngine:
     )
 
 
+def _epp_prompt_processor(tokenizer_id: str | None) -> PromptProcessor:
+    """The EPP must tokenize exactly like the workers: the model's tokenizer for MLX pods."""
+    return PromptProcessor.from_pretrained(tokenizer_id) if tokenizer_id else PromptProcessor()
+
+
 async def _run_demo(args: argparse.Namespace) -> None:
     if args.backend == "mlx":
+        from llmd_lite.workers.mlx_engine import MLX_AVAILABLE, MlxWorkerEngine
+
         if not MLX_AVAILABLE:
             print(
                 "Error: --backend mlx requires `uv sync --extra mlx` on Apple Silicon.",
                 file=sys.stderr,
             )
             sys.exit(1)
-        # Live MLX demo: launch 1 or 2 local MLX workers + EPP + Proxy
-        picker = EndpointPicker(routing_mode=RoutingMode(args.mode))
+        # Live MLX demo: 1..N local MLX workers (or 1 prefill + 1 decode) + EPP + Proxy.
+        import mlx_lm
+
+        model_and_tokenizer = mlx_lm.load(args.model)  # shared weights across local engines
+        picker = EndpointPicker(
+            routing_mode=RoutingMode(args.mode),
+            prompt_processor=PromptProcessor(model_and_tokenizer[1]),
+        )
         servers: list[LocalServer] = []
+        sidecars: list[RoutingSidecar] = []
         engines: list[WorkerEngine] = []
         roles = (
             [PodRole.PREFILL, PodRole.DECODE]
@@ -76,7 +92,7 @@ async def _run_demo(args: argparse.Namespace) -> None:
                 model_name=args.model,
                 transport="mlx_local",
             )
-            eng = MlxWorkerEngine(spec, model_id=args.model)
+            eng = MlxWorkerEngine(spec, model_id=args.model, model_and_tokenizer=model_and_tokenizer)
             engines.append(eng)
             srv = LocalServer(create_worker_app(eng), port=port)
             await srv.start()
@@ -84,11 +100,12 @@ async def _run_demo(args: argparse.Namespace) -> None:
             if role == PodRole.DECODE:
                 sc_port = find_free_port()
                 sc = RoutingSidecar(decode_pod_id=spec.pod_id, local_decode_url=srv.url)
+                sidecars.append(sc)
                 sc_srv = LocalServer(create_sidecar_app(sc), port=sc_port)
                 await sc_srv.start()
                 servers.append(sc_srv)
                 spec.sidecar_url = sc_srv.url
-            picker.register_pod(spec, local_engine=eng)
+            picker.register_pod(spec)
 
         epp_srv = LocalServer(create_epp_app(picker), port=args.epp_port)
         await epp_srv.start()
@@ -96,19 +113,22 @@ async def _run_demo(args: argparse.Namespace) -> None:
         proxy = InferenceProxy(epp_url=epp_srv.url)
         proxy_srv = LocalServer(create_proxy_app(proxy), port=args.proxy_port)
         await proxy_srv.start()
-        print(f"llmd-lite MLX cluster ready: Proxy={proxy_srv.url} EPP={epp_srv.url}")
+        print(f"llmd-lite MLX cluster ready: Proxy={proxy_srv.url} EPP={epp_srv.url}", flush=True)
         print("Try: curl -s http://127.0.0.1:8080/v1/completions -H 'Content-Type: application/json' "
               '-d \'{"prompt": "Explain KV cache prefix sharing in one sentence.", "max_tokens": 32}\'')
         try:
             await asyncio.Event().wait()
         finally:
-            await picker.stop()
             await proxy_srv.stop()
+            await proxy.aclose()
             await epp_srv.stop()
-            for s in servers:
-                await s.stop()
+            await picker.stop()
+            for srv in servers:
+                await srv.stop()
+            for sc in sidecars:
+                await sc.aclose()
             for e in engines:
-                e.close()
+                await e.aclose()
         return
 
     # Simulator demo cluster
@@ -129,12 +149,15 @@ async def _run_demo(args: argparse.Namespace) -> None:
         routing_mode=RoutingMode(args.mode),
         enable_batch=True,
         time_scale=args.time_scale,
+        proxy_port=args.proxy_port,
+        epp_port=args.epp_port,
     )
     print(f"llmd-lite SIM cluster ready ({args.mode}, {len(configs)} workers):")
     print(f"  Proxy : {cluster.proxy_url}")
     print(f"  EPP   : {cluster.epp_url}")
     for pid, (_, srv) in cluster.workers.items():
         print(f"  Worker: {pid} -> {srv.url}")
+    sys.stdout.flush()
     try:
         await asyncio.Event().wait()
     finally:
@@ -155,8 +178,8 @@ def main(argv: list[str] | None = None) -> None:
     p_w.add_argument("--revision", default="v1")
     p_w.add_argument("--transport", choices=["rdma", "tcp", "mlx_local"], default="rdma")
     p_w.add_argument("--model", default="mlx-community/Qwen2.5-1.5B-Instruct-4bit")
-    p_w.add_argument("--gpu-blocks", type=int, default=128)
-    p_w.add_argument("--cpu-blocks", type=int, default=512)
+    p_w.add_argument("--gpu-blocks", type=int, default=None)
+    p_w.add_argument("--cpu-blocks", type=int, default=None)
     p_w.add_argument("--time-scale", type=float, default=1.0)
     p_w.add_argument("--host", default="0.0.0.0")
     p_w.add_argument("--advertise-host", default="127.0.0.1")
@@ -171,9 +194,14 @@ def main(argv: list[str] | None = None) -> None:
     p_sc.add_argument("--port", type=int, default=8101)
 
     # epp
-    p_epp = sub.add_parser("epp", help="Run the Endpoint Picker (EPP) ext-proc RPC server")
+    p_epp = sub.add_parser("epp", help="Run the Endpoint Picker (EPP) RPC server (ext_proc-inspired, HTTP)")
     p_epp.add_argument("--mode", choices=["monolithic", "pd_disagg"], default="monolithic")
     p_epp.add_argument("--pods-json", default="[]", help="JSON list of PodSpec dicts to pre-register")
+    p_epp.add_argument(
+        "--tokenizer",
+        default=None,
+        help="HF tokenizer id (must match the workers' model; omit for the simulator backend)",
+    )
     p_epp.add_argument("--host", default="0.0.0.0")
     p_epp.add_argument("--port", type=int, default=8090)
 
@@ -189,7 +217,12 @@ def main(argv: list[str] | None = None) -> None:
     p_demo.add_argument("--mode", choices=["monolithic", "pd_disagg"], default="monolithic")
     p_demo.add_argument("--workers", type=int, default=4)
     p_demo.add_argument("--model", default="mlx-community/Qwen2.5-1.5B-Instruct-4bit")
-    p_demo.add_argument("--time-scale", type=float, default=0.1)
+    p_demo.add_argument(
+        "--time-scale",
+        type=float,
+        default=1.0,
+        help="sim only: wall seconds per simulated second (1.0 keeps proxy timings in sim units)",
+    )
     p_demo.add_argument("--proxy-port", type=int, default=8080)
     p_demo.add_argument("--epp-port", type=int, default=8090)
 
@@ -203,7 +236,9 @@ def main(argv: list[str] | None = None) -> None:
         sc = RoutingSidecar(decode_pod_id=args.decode_pod_id, local_decode_url=args.decode_url)
         uvicorn.run(create_sidecar_app(sc), host=args.host, port=args.port)
     elif args.cmd == "epp":
-        picker = EndpointPicker(routing_mode=RoutingMode(args.mode))
+        picker = EndpointPicker(
+            routing_mode=RoutingMode(args.mode), prompt_processor=_epp_prompt_processor(args.tokenizer)
+        )
         for raw_pod in json.loads(args.pods_json):
             picker.register_pod(PodSpec.model_validate(raw_pod))
         app = create_epp_app(picker)

@@ -1,46 +1,70 @@
-"""Milestone 1, 4, 6: Pluggable Filter -> Score -> Pick Scheduling Pipeline.
+"""Pluggable Filter -> Score -> Pick scheduling pipeline.
 
-Every scorer normalizes its output to `[0.0, 1.0]` (higher = better candidate) so weights are
-cleanly composable across orthogonal signals:
-  - `prefix-cache`: KV cache prefix match (Approximate or Precise+Tiered+Speculative)
-  - `queue`: penalizes waiting/running queues
-  - `kv-util`: penalizes high HBM KV cache utilization
-  - `token-load`: penalizes active in-flight tokens
-  - `latency`: predicts TTFT + TPOT using Milestone 4's Online Latency Predictor
-  - `session-affinity`: sticky routing for multi-turn agentic sessions (`x-llm-d-session-id`)
-  - `no-hit-lru`: when prefix hit is 0 everywhere, routes to least-recently-used pod
-  - `wide-ep`: rank-aware scoring for Wide-EP (DP attention + EP MoE experts)
+Every scorer returns a score in [0, 1] (higher = better). Two normalisation styles exist and
+neither is free:
+  * *adaptive* (min-max over the candidates, llm-d's default queue scorer): best/worst
+    candidate always get 1/0, so a 1-request difference is a full swing. It keeps the load
+    signal strong at any load level (good for spreading), but exaggerates noise when
+    candidates are nearly equal — which is why it is wrong for *continuous* signals such as
+    predicted latency (a 0.1 ms difference would become a full swing).
+  * *absolute*: a fixed transform such as `1 / (1 + x / scale)`. Small differences stay
+    small, but the score flattens as x grows, so at high load a queue signal expressed this
+    way is out-voted by fixed-range signals (KV utilisation) and requests herd (exp. 02/07).
+Choice here: queue depth (an integer count) uses adaptive; predicted latency uses an
+absolute transform in SLO units: `cost = w_ttft * TTFT/SLO_ttft + w_tpot * TPOT/SLO_tpot`,
+`score = 1 / (1 + cost)`. Weights are comparable only up to these transforms;
+experiments/07 sweeps them.
 
-Pickers:
-  - `max-score`: deterministic argmax
-  - `weighted-random`: softmax temperature sampling to break herds
+Per-request work (tokenization, block hashing, prefix matching) is done once and cached on
+`SchedulingContext`, which is shared by every scorer and by both P/D pipelines.
 """
 
 from __future__ import annotations
 
 import math
 import random
-import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from typing import Literal
 
+from llmd_lite import clock
 from llmd_lite.epp.kv_index import KVIndexBase, PrefixMatch
 from llmd_lite.predictor.online_predictor import (
     LatencyFeatures,
     LatencyPrediction,
     OnlineLatencyPredictor,
 )
-from llmd_lite.protocol.hashing import estimate_tokens
+from llmd_lite.protocol.prompt import PreparedPrompt, PromptProcessor
 from llmd_lite.protocol.types import ExtProcRequestArrival, PodRole, PodSnapshot
+
+_DEFAULT_PROCESSOR = PromptProcessor()
 
 
 @dataclass
 class SchedulingContext:
     request: ExtProcRequestArrival
-    prompt_tokens: int
+    prompt: PreparedPrompt
     prefix_matches: dict[str, PrefixMatch] = field(default_factory=dict)
     predictions: dict[str, LatencyPrediction] = field(default_factory=dict)
     selected_dp_ranks: dict[str, int] = field(default_factory=dict)
+
+    @classmethod
+    def build(
+        cls, request: ExtProcRequestArrival, processor: PromptProcessor | None = None
+    ) -> SchedulingContext:
+        proc = processor or _DEFAULT_PROCESSOR
+        return cls(request=request, prompt=proc.prepare(prompt=request.prompt, messages=request.messages))
+
+    @property
+    def prompt_tokens(self) -> int:
+        return max(1, self.prompt.num_tokens)
+
+    def match(self, kv_index: KVIndexBase, pod: PodSnapshot) -> PrefixMatch:
+        m = self.prefix_matches.get(pod.pod_id)
+        if m is None:
+            m = kv_index.match(pod.pod_id, self.prompt, pod.kv_namespace)
+            self.prefix_matches[pod.pod_id] = m
+        return m
 
 
 # ---------------------------------------------------------------------------
@@ -74,7 +98,7 @@ class RoleFilter(PodFilter):
 
 
 class RevisionLockstepFilter(PodFilter):
-    """Milestone 6: Guarantees strict model-revision alignment (no v1 P <-> v2 D pairing)."""
+    """Keep only pods of the request's rollout revision (never pair v1 P with v2 D)."""
 
     name = "revision-lockstep"
 
@@ -96,12 +120,12 @@ class CapacityFilter(PodFilter):
 
     def apply(self, pods: list[PodSnapshot], ctx: SchedulingContext) -> list[PodSnapshot]:
         eligible = [p for p in pods if p.metrics.gpu_cache_usage_perc < self.max_gpu_kv_util]
-        # Fail-open if all pods are at ceiling so flow control handles shedding cleanly
+        # Fail-open if all pods are at the ceiling so flow control handles shedding
         return eligible or pods
 
 
 # ---------------------------------------------------------------------------
-# Scorers (all output normalized [0.0, 1.0], higher = better)
+# Scorers (all output in [0.0, 1.0], higher = better)
 # ---------------------------------------------------------------------------
 
 
@@ -120,54 +144,84 @@ class PrefixCacheScorer(PodScorer):
         self.kv_index = kv_index
 
     def score(self, pods: list[PodSnapshot], ctx: SchedulingContext) -> dict[str, float]:
-        scores: dict[str, float] = {}
-        for p in pods:
-            match = self.kv_index.match_prompt(p.pod_id, ctx.request.prompt)
-            ctx.prefix_matches[p.pod_id] = match
-            scores[p.pod_id] = max(0.0, min(1.0, match.weighted_score))
-        return scores
+        return {
+            p.pod_id: max(0.0, min(1.0, ctx.match(self.kv_index, p).weighted_score)) for p in pods
+        }
+
+
+def _adaptive_lower_is_better(values: dict[str, float]) -> dict[str, float]:
+    lo, hi = min(values.values(), default=0.0), max(values.values(), default=0.0)
+    if hi - lo <= 0:
+        return {k: 1.0 for k in values}
+    return {k: (hi - v) / (hi - lo) for k, v in values.items()}
 
 
 class QueueDepthScorer(PodScorer):
+    """Queue pressure, lower is better.
+
+    signal:  `waiting` = the scraped waiting queue (llm-d's default queue scorer);
+             `load`    = running + waiting + in-flight credit (requests this EPP dispatched
+                         that the last scrape can't show yet), which also sees load below the
+                         server's batch limit and is robust to scrape lag.
+    mode:    `adaptive` = min-max over the candidates (llm-d's default);
+             `absolute` = 1 / (1 + x / scale). Absolute scores flatten as x grows, so at high
+                         load the queue signal gets weaker than fixed-range signals such as
+                         KV utilisation -> herding (see experiments/02 and 07).
+    """
+
     name = "queue"
 
-    def __init__(self, scale: float = 8.0) -> None:
-        self.scale = max(1.0, scale)
+    def __init__(
+        self,
+        scale: float = 4.0,
+        *,
+        mode: Literal["absolute", "adaptive"] = "adaptive",
+        signal: Literal["waiting", "load"] = "load",
+    ) -> None:
+        self.scale = max(1e-6, scale)
+        self.mode = mode
+        self.signal = signal
+
+    def _value(self, p: PodSnapshot) -> float:
+        if self.signal == "waiting":
+            return float(p.metrics.num_requests_waiting)
+        return float(p.queue_depth + p.inflight_credit)
 
     def score(self, pods: list[PodSnapshot], ctx: SchedulingContext) -> dict[str, float]:
-        # Higher queue depth -> lower score; uses relative + absolute damping
-        max_q = max((p.queue_depth for p in pods), default=0)
-        denom = max(self.scale, float(max_q))
-        return {p.pod_id: max(0.0, 1.0 - (p.queue_depth / denom)) for p in pods}
+        values = {p.pod_id: self._value(p) for p in pods}
+        if self.mode == "adaptive":
+            return _adaptive_lower_is_better(values)
+        return {pid: 1.0 / (1.0 + v / self.scale) for pid, v in values.items()}
+
+
+class LeastRequestScorer(PodScorer):
+    """Envoy-style least-request: fewest requests this EPP has in flight on the pod."""
+
+    name = "least-request"
+
+    def score(self, pods: list[PodSnapshot], ctx: SchedulingContext) -> dict[str, float]:
+        return {p.pod_id: 1.0 / (1.0 + p.in_flight) for p in pods}
 
 
 class KVUtilScorer(PodScorer):
     name = "kv-util"
 
     def score(self, pods: list[PodSnapshot], ctx: SchedulingContext) -> dict[str, float]:
-        return {
-            p.pod_id: max(0.0, min(1.0, 1.0 - p.metrics.gpu_cache_usage_perc))
-            for p in pods
-        }
+        return {p.pod_id: max(0.0, min(1.0, 1.0 - p.metrics.gpu_cache_usage_perc)) for p in pods}
 
 
 class TokenLoadScorer(PodScorer):
     name = "token-load"
 
-    def __init__(self, max_tokens_scale: int = 8192) -> None:
-        self.max_tokens_scale = max(256, max_tokens_scale)
+    def __init__(self, scale_tokens: float = 8192.0) -> None:
+        self.scale_tokens = max(1.0, scale_tokens)
 
     def score(self, pods: list[PodSnapshot], ctx: SchedulingContext) -> dict[str, float]:
-        max_t = max((p.metrics.active_tokens for p in pods), default=0)
-        denom = max(float(self.max_tokens_scale), float(max_t))
-        return {
-            p.pod_id: max(0.0, 1.0 - (p.metrics.active_tokens / denom))
-            for p in pods
-        }
+        return {p.pod_id: 1.0 / (1.0 + p.metrics.active_tokens / self.scale_tokens) for p in pods}
 
 
 class LatencyScorer(PodScorer):
-    """Milestone 4: Uses OnlineLatencyPredictor to score pods by predicted TTFT & TPOT."""
+    """Scores pods by predicted TTFT/TPOT expressed in units of the request's SLOs."""
 
     name = "latency"
 
@@ -178,31 +232,29 @@ class LatencyScorer(PodScorer):
         kv_index: KVIndexBase | None = None,
         ttft_weight: float = 0.65,
         tpot_weight: float = 0.35,
+        default_slo_ttft_ms: float = 500.0,
+        default_slo_tpot_ms: float = 50.0,
     ) -> None:
         self.predictor = predictor
         self.kv_index = kv_index
         self.ttft_weight = ttft_weight
         self.tpot_weight = tpot_weight
+        self.default_slo_ttft_ms = default_slo_ttft_ms
+        self.default_slo_tpot_ms = default_slo_tpot_ms
 
     def score(self, pods: list[PodSnapshot], ctx: SchedulingContext) -> dict[str, float]:
-        costs: dict[str, float] = {}
-        target_ttft = ctx.request.target_slo_ttft_ms or 150.0
-        target_tpot = ctx.request.target_slo_tpot_ms or 25.0
-
+        slo_ttft = ctx.request.target_slo_ttft_ms or self.default_slo_ttft_ms
+        slo_tpot = ctx.request.target_slo_tpot_ms or self.default_slo_tpot_ms
+        scores: dict[str, float] = {}
         for p in pods:
-            match = ctx.prefix_matches.get(p.pod_id)
-            if match is None and self.kv_index is not None:
-                match = self.kv_index.match_prompt(p.pod_id, ctx.request.prompt)
-                ctx.prefix_matches[p.pod_id] = match
-            hit_ratio = match.hit_ratio if match else 0.0
-            uncached = max(1, int(ctx.prompt_tokens * (1.0 - hit_ratio)))
+            hit_ratio = ctx.match(self.kv_index, p).hit_ratio if self.kv_index is not None else 0.0
             feats = LatencyFeatures(
                 prompt_tokens=ctx.prompt_tokens,
-                uncached_prompt_tokens=uncached,
+                uncached_prompt_tokens=max(1, int(ctx.prompt_tokens * (1.0 - hit_ratio))),
                 prefix_hit_ratio=hit_ratio,
                 max_tokens=ctx.request.max_tokens,
                 running_reqs=p.metrics.num_requests_running,
-                waiting_reqs=p.metrics.num_requests_waiting,
+                waiting_reqs=p.effective_waiting,
                 gpu_kv_util=p.metrics.gpu_cache_usage_perc,
                 active_tokens=p.metrics.active_tokens,
                 gpu_profile=p.spec.gpu_profile,
@@ -210,106 +262,92 @@ class LatencyScorer(PodScorer):
             )
             pred = self.predictor.predict(feats)
             ctx.predictions[p.pod_id] = pred
-            norm_cost = self.ttft_weight * (pred.ttft_ms / target_ttft) + self.tpot_weight * (
-                pred.tpot_ms / target_tpot
-            )
-            costs[p.pod_id] = norm_cost
-
-        # Convert relative cost into normalized [0, 1] score (lower latency -> higher score)
-        max_cost = max(costs.values(), default=1.0)
-        min_cost = min(costs.values(), default=0.0)
-        span = max(max_cost - min_cost, 1e-6)
-        if max_cost - min_cost < 1e-4:
-            return {pid: 1.0 for pid in costs}
-        return {pid: max(0.0, min(1.0, 1.0 - (c - min_cost) / span)) for pid, c in costs.items()}
+            cost = self.ttft_weight * pred.ttft_ms / slo_ttft + self.tpot_weight * pred.tpot_ms / slo_tpot
+            scores[p.pod_id] = 1.0 / (1.0 + max(0.0, cost))
+        return scores
 
 
 class SessionAffinityScorer(PodScorer):
-    """Sticky routing for multi-turn agentic sessions via `x-llm-d-session-id`."""
+    """Sticky routing for multi-turn sessions (`x-session-id`, namespaced by tenant at the proxy)."""
 
     name = "session-affinity"
 
-    def __init__(self, ttl_s: float = 300.0) -> None:
+    def __init__(self, ttl_s: float = 300.0, max_sessions: int = 100_000) -> None:
         self.ttl_s = ttl_s
+        self.max_sessions = max_sessions
         self._sessions: dict[str, tuple[str, float]] = {}
 
     def record_session(self, session_id: str | None, pod_id: str) -> None:
-        if session_id:
-            self._sessions[session_id] = (pod_id, time.time() + self.ttl_s)
+        if not session_id:
+            return
+        now = clock.now()
+        if len(self._sessions) >= self.max_sessions:
+            for sid in [s for s, (_, exp) in self._sessions.items() if exp < now]:
+                del self._sessions[sid]
+        self._sessions[session_id] = (pod_id, now + self.ttl_s)
 
     def score(self, pods: list[PodSnapshot], ctx: SchedulingContext) -> dict[str, float]:
         sid = ctx.request.session_id
-        if not sid or sid not in self._sessions:
+        entry = self._sessions.get(sid) if sid else None
+        if entry is None:
             return {p.pod_id: 0.0 for p in pods}
-        target_pod, expiry = self._sessions[sid]
-        if expiry < time.time():
-            self._sessions.pop(sid, None)
+        target_pod, expiry = entry
+        if expiry < clock.now():
+            self._sessions.pop(sid, None)  # type: ignore[arg-type]
             return {p.pod_id: 0.0 for p in pods}
         return {p.pod_id: 1.0 if p.pod_id == target_pod else 0.0 for p in pods}
 
 
 class NoHitLRUScorer(PodScorer):
-    """When prefix cache hit == 0 on all pods, pick the least-recently-used pod.
-
-    Prevents new cold prompts from clobbering warm KV caches on recently-active pods!
-    """
+    """When no candidate has a prefix hit, prefer the least-recently-used pod so cold prompts
+    spread out instead of clobbering warm caches."""
 
     name = "no-hit-lru"
 
-    def __init__(self) -> None:
+    def __init__(self, kv_index: KVIndexBase | None = None) -> None:
+        self.kv_index = kv_index
         self._last_used: dict[str, float] = {}
 
     def record_used(self, pod_id: str) -> None:
-        self._last_used[pod_id] = time.time()
+        self._last_used[pod_id] = clock.now()
 
     def score(self, pods: list[PodSnapshot], ctx: SchedulingContext) -> dict[str, float]:
-        # Only activate when there is no prefix cache hit on any candidate
-        any_hit = any(
-            (ctx.prefix_matches.get(p.pod_id) and ctx.prefix_matches[p.pod_id].matched_blocks > 0)
-            for p in pods
-        )
+        if self.kv_index is not None:
+            any_hit = any(ctx.match(self.kv_index, p).matched_blocks > 0 for p in pods)
+        else:
+            any_hit = any(m.matched_blocks > 0 for m in ctx.prefix_matches.values())
         if any_hit or len(pods) <= 1:
             return {p.pod_id: 0.5 for p in pods}
-
         ordered = sorted(pods, key=lambda p: self._last_used.get(p.pod_id, 0.0))
         n = len(ordered)
         return {p.pod_id: (n - 1 - idx) / max(1, n - 1) for idx, p in enumerate(ordered)}
 
 
-class WideEPRankScorer(PodScorer):
-    """Milestone 6: Rank-aware scorer for Wide-EP (Data-Parallel Attention + Expert-Parallel MoE).
+class DPRankScorer(PodScorer):
+    """Data-parallel rank selection for wide-EP pods, by load only.
 
-    Scores each pod by its best DP rank: rewarding high MoE `hot_experts` overlap with
-    `request.target_experts` and low per-rank active attention load.
+    Picks each pod's least-loaded DP attention rank (running + waiting) and scores the pod by
+    that rank's load. There is deliberately no "expert affinity": MoE experts are chosen per
+    token, per layer, at runtime by the gate, and in wide-EP every rank's tokens reach experts
+    on all EP ranks, so a request carries no stable expert preference to route on.
     """
 
-    name = "wide-ep"
+    name = "dp-rank"
+
+    def __init__(self, scale: float = 4.0) -> None:
+        self.scale = max(1e-6, scale)
 
     def score(self, pods: list[PodSnapshot], ctx: SchedulingContext) -> dict[str, float]:
         scores: dict[str, float] = {}
-        target_experts = set(ctx.request.target_experts)
-
         for p in pods:
-            ranks = p.metrics.wide_ep_ranks
+            ranks = p.metrics.dp_ranks
             if not ranks:
                 scores[p.pod_id] = 0.5
                 continue
-
-            best_rank_score = -1.0
-            best_rank_id = ranks[0].dp_rank
-            for r in ranks:
-                load_score = max(0.0, 1.0 - (r.active_requests / 8.0))
-                if target_experts and r.hot_experts:
-                    overlap = len(target_experts.intersection(r.hot_experts)) / len(target_experts)
-                else:
-                    overlap = 0.5
-                rank_score = 0.55 * overlap + 0.45 * load_score
-                if rank_score > best_rank_score:
-                    best_rank_score = rank_score
-                    best_rank_id = r.dp_rank
-
-            ctx.selected_dp_ranks[p.pod_id] = best_rank_id
-            scores[p.pod_id] = max(0.0, min(1.0, best_rank_score))
+            best = min(ranks, key=lambda r: (r.active_requests + r.waiting_requests, r.dp_rank))
+            ctx.selected_dp_ranks[p.pod_id] = best.dp_rank
+            load = best.active_requests + best.waiting_requests
+            scores[p.pod_id] = 1.0 / (1.0 + load / self.scale)
         return scores
 
 
@@ -327,14 +365,21 @@ class PodPicker(ABC):
 
 
 class MaxScorePicker(PodPicker):
+    """Argmax with a random tie-break (a fixed tie-break would herd onto the first pod)."""
+
     name = "max-score"
 
+    def __init__(self, seed: int | None = None) -> None:
+        self._rng = random.Random(seed)
+
     def pick(self, scored: dict[str, float]) -> str:
-        return max(scored.items(), key=lambda kv: kv[1])[0]
+        best = max(scored.values())
+        ties = [pid for pid, v in scored.items() if v >= best - 1e-12]
+        return ties[0] if len(ties) == 1 else self._rng.choice(ties)
 
 
 class WeightedRandomPicker(PodPicker):
-    """Softmax temperature sampling over pod scores to mitigate hot-spotting herds."""
+    """Softmax temperature sampling over pod scores to mitigate herding."""
 
     name = "weighted-random"
 
@@ -346,14 +391,40 @@ class WeightedRandomPicker(PodPicker):
         items = list(scored.items())
         max_s = max(v for _, v in items)
         weights = [math.exp((v - max_s) / self.temperature) for _, v in items]
-        total = sum(weights)
-        r = self._rng.random() * total
+        r = self._rng.random() * sum(weights)
         acc = 0.0
         for (pid, _), w in zip(items, weights, strict=True):
             acc += w
             if r <= acc:
                 return pid
         return items[-1][0]
+
+
+class RoundRobinPicker(PodPicker):
+    """Ignores scores; cycles through candidates (what a plain L4/L7 balancer does)."""
+
+    name = "round-robin"
+
+    def __init__(self) -> None:
+        self._i = 0
+
+    def pick(self, scored: dict[str, float]) -> str:
+        ids = sorted(scored)
+        pid = ids[self._i % len(ids)]
+        self._i += 1
+        return pid
+
+
+class RandomPicker(PodPicker):
+    """Ignores scores; uniform random (kube-proxy iptables-mode Service behaviour)."""
+
+    name = "random"
+
+    def __init__(self, seed: int | None = None) -> None:
+        self._rng = random.Random(seed)
+
+    def pick(self, scored: dict[str, float]) -> str:
+        return self._rng.choice(sorted(scored))
 
 
 # ---------------------------------------------------------------------------
@@ -385,21 +456,18 @@ class SchedulerPipeline:
         scorers: list[WeightedScorer] | None = None,
         picker: PodPicker | None = None,
     ) -> None:
-        self.filters: list[PodFilter] = filters or [HealthyPodFilter(), CapacityFilter()]
+        self.filters: list[PodFilter] = filters if filters is not None else [HealthyPodFilter(), CapacityFilter()]
         self.scorers: list[WeightedScorer] = scorers or []
         self.picker: PodPicker = picker or MaxScorePicker()
 
     def schedule(
         self,
         pods: list[PodSnapshot],
-        request: ExtProcRequestArrival,
+        request: ExtProcRequestArrival | SchedulingContext,
         *,
         extra_filters: list[PodFilter] | None = None,
     ) -> ScheduleResult | None:
-        ctx = SchedulingContext(
-            request=request,
-            prompt_tokens=max(1, estimate_tokens(request.prompt)),
-        )
+        ctx = request if isinstance(request, SchedulingContext) else SchedulingContext.build(request)
         candidates = list(pods)
         for flt in list(self.filters) + list(extra_filters or []):
             candidates = flt.apply(candidates, ctx)
@@ -409,18 +477,12 @@ class SchedulerPipeline:
         total_scores: dict[str, float] = {p.pod_id: 0.0 for p in candidates}
         per_scorer: dict[str, dict[str, float]] = {}
         weight_sum = sum(ws.weight for ws in self.scorers) or 1.0
-
         for ws in self.scorers:
             s_map = ws.scorer.score(candidates, ctx)
             per_scorer[ws.scorer.name] = s_map
             for pid, val in s_map.items():
-                total_scores[pid] = total_scores.get(pid, 0.0) + (val * ws.weight) / weight_sum
+                total_scores[pid] += (val * ws.weight) / weight_sum
 
         chosen_id = self.picker.pick(total_scores)
         chosen = next(p for p in candidates if p.pod_id == chosen_id)
-        return ScheduleResult(
-            pod=chosen,
-            total_scores=total_scores,
-            per_scorer=per_scorer,
-            context=ctx,
-        )
+        return ScheduleResult(pod=chosen, total_scores=total_scores, per_scorer=per_scorer, context=ctx)

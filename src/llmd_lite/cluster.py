@@ -1,8 +1,10 @@
 """Local multi-service cluster harness (real Uvicorn HTTP servers + ZMQ PUB/SUB).
 
-Used by `llmd-lite demo`, the 6 runnable experiment scripts, and end-to-end integration tests
-so every component (Workers, Sidecars, EPP, Proxy, BatchProcessor) talks over real HTTP/SSE
-and real ZeroMQ sockets on localhost with deterministic startup and clean teardown.
+Used by `llmd-lite demo`, functional experiments and end-to-end integration tests so every
+component (Workers, Sidecars, EPP, Proxy, BatchProcessor) talks over real HTTP/SSE and real
+ZeroMQ sockets on localhost. The EPP scrapes worker `/metrics` over HTTP like production (no
+in-process "oracle" metrics). Quantitative experiments use the virtual-clock DES instead
+(llmd_lite/sim/des.py), because wall-clock HTTP overhead does not scale with `time_scale`.
 """
 
 from __future__ import annotations
@@ -102,14 +104,16 @@ class LocalCluster:
     async def stop(self) -> None:
         if self.batch_processor is not None:
             await self.batch_processor.shutdown()
-        await self.epp.stop()
         await self.proxy_server.stop()
+        await self.proxy.aclose()
         await self.epp_server.stop()
-        for _, srv in self.sidecars.values():
+        await self.epp.stop()
+        for sidecar, srv in self.sidecars.values():
             await srv.stop()
+            await sidecar.aclose()
         for engine, srv in self.workers.values():
             await srv.stop()
-            engine.close()
+            await engine.aclose()
 
 
 async def start_sim_cluster(
@@ -121,7 +125,9 @@ async def start_sim_cluster(
     enable_batch: bool = False,
     time_scale: float = 0.02,
     bind_zmq: bool = True,
-    scrape_interval_s: float = 0.15,
+    scrape_interval_s: float = 0.05,
+    proxy_port: int | None = None,
+    epp_port: int | None = None,
 ) -> LocalCluster:
     """Spin up a full real-HTTP + real-ZMQ local cluster with simulated GPU workers."""
     picker = epp or EndpointPicker(routing_mode=routing_mode)
@@ -148,9 +154,10 @@ async def start_sim_cluster(
         )
         engine = SimWorkerEngine(
             spec,
-            gpu_capacity_blocks=int(cfg.get("gpu_capacity_blocks", 128)),
-            cpu_capacity_blocks=int(cfg.get("cpu_capacity_blocks", 512)),
-            max_concurrent_reqs=int(cfg.get("max_concurrent_reqs", 16)),
+            gpu_capacity_blocks=cfg.get("gpu_capacity_blocks"),
+            cpu_capacity_blocks=cfg.get("cpu_capacity_blocks"),
+            max_num_seqs=int(cfg.get("max_num_seqs", cfg.get("max_concurrent_reqs", 64))),
+            max_batched_tokens=int(cfg.get("max_batched_tokens", 2048)),
             time_scale=float(cfg.get("time_scale", time_scale)),
             bind_zmq=bind_zmq,
         )
@@ -167,13 +174,18 @@ async def start_sim_cluster(
             spec.sidecar_url = sc_server.url
             sidecars[pod_id] = (sidecar, sc_server)
 
-        picker.register_pod(spec, local_engine=engine)
+        picker.register_pod(spec)
 
-    epp_server = LocalServer(create_epp_app(picker))
+    epp_server = LocalServer(create_epp_app(picker), port=epp_port)
     await epp_server.start()
     picker.start()
+    # Wait for the first full scrape so pods don't start out "stale" (= no headroom).
+    for _ in range(200):
+        if all(s.metrics.scraped_at > 0 and s.metrics.healthy for s in picker.data_layer.list_snapshots()):
+            break
+        await asyncio.sleep(0.01)
 
-    proxy_port = find_free_port()
+    proxy_port = proxy_port or find_free_port()
     internal_token = "llmd-internal-batch"
     proxy = InferenceProxy(
         epp_url=epp_server.url,
@@ -184,9 +196,7 @@ async def start_sim_cluster(
     if enable_batch:
         batch_proc = GatedBatchProcessor(
             proxy_url=f"http://127.0.0.1:{proxy_port}",
-            saturation_fn=lambda: picker.flow_controller.detector.saturation_ratio(
-                picker.data_layer.list_snapshots(), picker.flow_controller.in_flight_count
-            ),
+            saturation_fn=picker.flow_controller.saturation,
             config=BatchProcessorConfig(internal_caller_token=internal_token),
         )
     proxy_server = LocalServer(
@@ -195,7 +205,8 @@ async def start_sim_cluster(
     )
     await proxy_server.start()
 
-    # Give ZMQ SUB sockets a tiny moment to complete TCP handshake with worker PUB sockets
+    # Give ZMQ SUB sockets a moment to connect; anything missed is recovered by the
+    # indexer's snapshot resync on discovery.
     if bind_zmq:
         await asyncio.sleep(0.05)
 

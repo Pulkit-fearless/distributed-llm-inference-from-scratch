@@ -1,0 +1,78 @@
+{
+  "rows": [
+    {
+      "variant": "lockstep filter (default)",
+      "seed": 1,
+      "pd_requests": 600.0,
+      "cross_revision_pairs": 0.0,
+      "kv_refused": 0.0,
+      "v2_share": 0.5
+    },
+    {
+      "variant": "lockstep filter (default)",
+      "seed": 2,
+      "pd_requests": 600.0,
+      "cross_revision_pairs": 0.0,
+      "kv_refused": 0.0,
+      "v2_share": 0.5
+    },
+    {
+      "variant": "lockstep filter (default)",
+      "seed": 3,
+      "pd_requests": 600.0,
+      "cross_revision_pairs": 0.0,
+      "kv_refused": 0.0,
+      "v2_share": 0.5
+    },
+    {
+      "variant": "no lockstep filter (ablation)",
+      "seed": 1,
+      "pd_requests": 600.0,
+      "cross_revision_pairs": 295.0,
+      "kv_refused": 295.0,
+      "v2_share": 0.5
+    },
+    {
+      "variant": "no lockstep filter (ablation)",
+      "seed": 2,
+      "pd_requests": 600.0,
+      "cross_revision_pairs": 285.0,
+      "kv_refused": 285.0,
+      "v2_share": 0.5
+    },
+    {
+      "variant": "no lockstep filter (ablation)",
+      "seed": 3,
+      "pd_requests": 600.0,
+      "cross_revision_pairs": 293.0,
+      "kv_refused": 293.0,
+      "v2_share": 0.5
+    }
+  ],
+  "aggregate": [
+    {
+      "variant": "lockstep filter (default)",
+      "n_seeds": 3,
+      "pd_requests": 600.0,
+      "pd_requests_std": 0.0,
+      "cross_revision_pairs": 0.0,
+      "cross_revision_pairs_std": 0.0,
+      "kv_refused": 0.0,
+      "kv_refused_std": 0.0,
+      "v2_share": 0.5,
+      "v2_share_std": 0.0
+    },
+    {
+      "variant": "no lockstep filter (ablation)",
+      "n_seeds": 3,
+      "pd_requests": 600.0,
+      "pd_requests_std": 0.0,
+      "cross_revision_pairs": 291.0,
+      "cross_revision_pairs_std": 5.291502622129181,
+      "kv_refused": 291.0,
+      "kv_refused_std": 5.291502622129181,
+      "v2_share": 0.5,
+      "v2_share_std": 0.0
+    }
+  ]
+}
