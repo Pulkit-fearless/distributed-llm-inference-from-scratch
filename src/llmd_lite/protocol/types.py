@@ -9,28 +9,45 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-# Trust-boundary and internal routing headers (matching llm-d conventions)
+from llmd_lite import clock
+
+# Header names follow the current llm-d Router where an upstream equivalent exists
+# (pkg/epp/metadata/consts.go, pkg/common/request/constants.go in llm-d/llm-d-router).
 HEADER_OBJECTIVE = "x-llm-d-inference-objective"
 HEADER_FAIRNESS_ID = "x-llm-d-inference-fairness-id"
-HEADER_SESSION_ID = "x-llm-d-session-id"
-HEADER_MODEL_REVISION = "x-llm-d-model-revision"
+HEADER_SLO_TTFT_MS = "x-llm-d-slo-ttft-ms"
+HEADER_SLO_TPOT_MS = "x-llm-d-slo-tpot-ms"
+# Upstream's session-ID affinity strategy reads `x-session-id` by default.
+HEADER_SESSION_ID = "x-session-id"
+# Selected rollout revision; router-owned (set by the rollout controller, never by clients).
+HEADER_MODEL_REVISION = "x-llm-d-disagg-revision"
 HEADER_REQUEST_ID = "x-request-id"
-HEADER_PREFILLER_HOST_PORT = "x-prefiller-host-port"
+HEADER_PREFILLER_HOST_PORT = "x-llm-d-prefiller-host-port"
+HEADER_FLOW_QUEUE_DURATION_MS = "x-llm-d-flow-queue-duration-ms"
+# Internal headers of this project (no upstream equivalent name).
 HEADER_PREFILL_POD = "x-llm-d-prefill-pod"
 HEADER_DECODE_POD = "x-llm-d-decode-pod"
 HEADER_P2P_SOURCE_URL = "x-llm-d-p2p-source-url"
 HEADER_P2P_SOURCE_POD = "x-llm-d-p2p-source-pod"
 
-# Untrusted clients must never spoof these headers past the L7 Proxy.
+# Router-owned headers: untrusted clients must never set these past the L7 Proxy.
+# Session id and per-request SLO headers stay client-controlled on purpose: session id is
+# namespaced by the authenticated tenant at the proxy, and an SLO header only reorders the
+# caller's *own* flow queue (EDF ordering is per flow), so neither can escalate priority.
 TRUST_BOUNDARY_HEADERS: frozenset[str] = frozenset(
     {
         HEADER_OBJECTIVE,
         HEADER_FAIRNESS_ID,
+        HEADER_MODEL_REVISION,
         HEADER_PREFILLER_HOST_PORT,
         HEADER_PREFILL_POD,
         HEADER_DECODE_POD,
         HEADER_P2P_SOURCE_URL,
         HEADER_P2P_SOURCE_POD,
+        # Deprecated upstream aliases are stripped too so they can't be smuggled in.
+        "x-gateway-inference-objective",
+        "x-gateway-inference-fairness-id",
+        "x-prefiller-host-port",
     }
 )
 
@@ -103,7 +120,19 @@ class KVEvent(BaseModel):
     parent_block_hash: str | None = None
     tier: StorageTier = StorageTier.GPU
     seq: int = 0
-    timestamp: float = Field(default_factory=time.time)
+    # Publisher incarnation: a new epoch means the worker restarted and seq restarted at 1.
+    epoch: str = ""
+    timestamp: float = Field(default_factory=clock.now)
+
+
+class KVSnapshot(BaseModel):
+    """Full resident-block state of one worker, consistent with event `seq` of `epoch`."""
+
+    pod_id: str
+    epoch: str
+    seq: int
+    gpu_blocks: list[str] = Field(default_factory=list)
+    cpu_blocks: list[str] = Field(default_factory=list)
 
 
 class KVTransferParams(BaseModel):
@@ -119,17 +148,25 @@ class KVTransferParams(BaseModel):
     transport: str = "rdma"  # "rdma" | "tcp" | "mlx_local"
     prefill_ttft_ms: float = 0.0
     first_token: str = ""
+    # Token id sampled by prefill; decode emits it first and feeds it as its first input.
+    first_token_id: int | None = None
+    finished: bool = False  # prefill already hit EOS
+    # KV namespace (model@revision) the tensors were computed with; decode refuses a mismatch.
+    kv_namespace: str = ""
     payload_ref: str | None = None  # optional serialized tensor handle for live MLX P->D
 
 
-class WideEpRankState(BaseModel):
-    """Per-rank load metrics for Wide Expert Parallelism (DP attention + EP experts)."""
+class DpRankState(BaseModel):
+    """Per-data-parallel-rank load of a wide-EP pod (DP attention ranks).
+
+    Only load is tracked: in wide-EP every token is dispatched to experts on all EP ranks by
+    the router *inside* each MoE layer, so a request has no meaningful "expert affinity".
+    """
 
     dp_rank: int
     active_requests: int = 0
+    waiting_requests: int = 0
     kv_cache_usage: float = 0.0
-    hot_experts: list[int] = Field(default_factory=list)
-    expert_load: dict[int, float] = Field(default_factory=dict)
 
 
 class PodSpec(BaseModel):
@@ -155,27 +192,49 @@ class PodMetrics(BaseModel):
     cpu_cache_usage_perc: float = 0.0
     prefix_cache_hit_rate: float = 0.0
     active_tokens: int = 0
+    kv_events_seq: int = 0
     avg_ttft_ms: float = 0.0
     avg_tpot_ms: float = 0.0
     p90_ttft_ms: float = 0.0
     p90_tpot_ms: float = 0.0
     total_completed: int = 0
     healthy: bool = True
-    wide_ep_ranks: list[WideEpRankState] = Field(default_factory=list)
-    scraped_at: float = Field(default_factory=time.time)
+    dp_ranks: list[DpRankState] = Field(default_factory=list)
+    scraped_at: float = Field(default_factory=clock.now)
 
 
 class PodSnapshot(BaseModel):
     spec: PodSpec
     metrics: PodMetrics = Field(default_factory=PodMetrics)
+    # Requests the EPP dispatched to this pod and has not seen complete (from its leases).
+    in_flight: int = 0
 
     @property
     def pod_id(self) -> str:
         return self.spec.pod_id
 
     @property
+    def kv_namespace(self) -> str:
+        from llmd_lite.protocol.hashing import kv_namespace
+
+        return kv_namespace(self.spec.model_name, self.spec.model_revision)
+
+    @property
     def queue_depth(self) -> int:
         return self.metrics.num_requests_running + self.metrics.num_requests_waiting
+
+    @property
+    def inflight_credit(self) -> int:
+        """Dispatched requests the last scrape doesn't reflect yet (llm-d inflight-load-producer):
+        `max(0, in_flight - (waiting + running))`."""
+        return max(0, self.in_flight - self.queue_depth)
+
+    @property
+    def effective_waiting(self) -> int:
+        return self.metrics.num_requests_waiting + self.inflight_credit
+
+    def metrics_age_s(self, now: float) -> float:
+        return max(0.0, now - self.metrics.scraped_at)
 
 
 # --- OpenAI-compatible inference payloads ---
@@ -198,8 +257,6 @@ class CompletionRequest(BaseModel):
     kv_transfer_params: KVTransferParams | None = None
     p2p_source_url: str | None = None
     p2p_block_hashes: list[str] = Field(default_factory=list)
-    # Wide-EP routing hint (optional MoE expert affinity distribution)
-    target_experts: list[int] = Field(default_factory=list)
     dp_rank_hint: int | None = None
     request_id: str | None = None
 
@@ -215,23 +272,24 @@ class ChatCompletionRequest(BaseModel):
     kv_transfer_params: KVTransferParams | None = None
     p2p_source_url: str | None = None
     p2p_block_hashes: list[str] = Field(default_factory=list)
-    target_experts: list[int] = Field(default_factory=list)
     dp_rank_hint: int | None = None
     request_id: str | None = None
 
-    def render_prompt(self) -> str:
-        parts = [f"<|{m.role}|>\n{m.content}" for m in self.messages]
-        parts.append("<|assistant|>\n")
-        return "\n".join(parts)
 
-
-# --- Proxy <-> EPP ext-proc RPC contract ---
+# --- Proxy <-> EPP RPC contract ---
+# Inspired by Envoy ext_proc, but NOT ext_proc: real ext_proc is one bidirectional gRPC stream
+# per request whose lifetime equals the request's, so the EPP learns about completion (or a
+# dropped client) for free. Here arrival and completion are two independent HTTP calls, which
+# is why the EPP holds admission *leases* with a TTL (see epp/flow_control.py).
 
 
 class ExtProcRequestArrival(BaseModel):
     request_id: str = Field(default_factory=lambda: f"req-{uuid.uuid4().hex[:12]}")
     model: str = "Qwen2.5-1.5B-Instruct"
-    prompt: str
+    # Exactly one of `prompt` (/v1/completions) or `messages` (/v1/chat/completions). The EPP
+    # renders + tokenizes once with the model's tokenizer (protocol/prompt.py).
+    prompt: str = ""
+    messages: list[ChatMessage] | None = None
     max_tokens: int = 64
     objective: str = "standard"
     fairness_id: str = "default"
@@ -239,8 +297,6 @@ class ExtProcRequestArrival(BaseModel):
     model_revision: str | None = None
     target_slo_ttft_ms: float | None = None
     target_slo_tpot_ms: float | None = None
-    target_experts: list[int] = Field(default_factory=list)
-    arrival_ts: float = Field(default_factory=time.time)
 
 
 class ExtProcRouteDecision(BaseModel):
@@ -266,6 +322,8 @@ class ExtProcRouteDecision(BaseModel):
     prefix_hit_ratio: float = 0.0
     reason: str = ""
     http_status: int = 200
+    # Lease the proxy must release on completion; the EPP reaps it after `lease_ttl_s`.
+    lease_ttl_s: float = 0.0
 
 
 class ExtProcResponseComplete(BaseModel):
@@ -276,18 +334,15 @@ class ExtProcResponseComplete(BaseModel):
     output_tokens: int = 0
     uncached_prompt_tokens: int = 0
     prefix_hit_ratio: float = 0.0
-    ttft_ms: float = 0.0
+    # Proxy-measured, client-perceived timings (wall clock at the proxy):
+    # e2e_ttft = arrival -> first token (includes EPP queue wait, P/D phase 1 + KV transfer);
+    # dispatch_ttft = routing decision -> first token (the part the chosen pod is responsible for).
+    e2e_ttft_ms: float = 0.0
+    dispatch_ttft_ms: float = 0.0
     tpot_ms: float = 0.0
     total_latency_ms: float = 0.0
     status_code: int = 200
     error: str | None = None
-    # Feature snapshot recorded at dispatch for online latency predictor training
-    running_reqs_at_dispatch: int = 0
-    waiting_reqs_at_dispatch: int = 0
-    gpu_kv_util_at_dispatch: float = 0.0
-    active_tokens_at_dispatch: int = 0
-    gpu_profile: GpuProfileName = GpuProfileName.H100_SXM
-    tp_size: int = 1
 
 
 # --- Milestone 6: OpenAI-compatible /v1/batches ---

@@ -1,11 +1,11 @@
-"""Milestone 5: Decode Pod Routing Sidecar.
+"""Decode-pod routing sidecar (mirrors llm-d-routing-sidecar's NIXL v2 flow).
 
 First principles:
 Why put the 2-phase P -> D coordinator in a **sidecar co-located with the Decode pod**
 instead of inside the centralized L7 Proxy?
 1. The L7 Proxy stays stateless and ultra-thin: it routes to one backend URL (`decode_sidecar_url`)
-   and attaches one header (`x-prefiller-host-port`).
-2. When EPP's `DisaggDecider` skips prefill (`x-prefiller-host-port` absent), the sidecar
+   and attaches one header (`x-llm-d-prefiller-host-port`).
+2. When EPP's `DisaggDecider` skips prefill (header absent), the sidecar
    forwards directly to `localhost` Decode with near-zero latency.
 3. When remote prefill IS needed, the sidecar executes:
    - Phase 1: `POST {prefill_url}/v1/...` with `max_tokens=1, stream=False, do_remote_decode=True`
@@ -15,14 +15,15 @@ instead of inside the centralized L7 Proxy?
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from llmd_lite.protocol.types import HEADER_PREFILL_POD, HEADER_PREFILLER_HOST_PORT
+
+_DEPRECATED_PREFILLER_HEADER = "x-prefiller-host-port"
 
 
 class RoutingSidecar:
@@ -40,6 +41,18 @@ class RoutingSidecar:
         self.timeout_s = timeout_s
         self.disagg_requests = 0
         self.bypass_requests = 0
+        self._client: httpx.AsyncClient | None = None
+
+    @property
+    def client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=self.timeout_s)
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
 
     async def handle_inference(
         self,
@@ -47,7 +60,7 @@ class RoutingSidecar:
         payload: dict[str, Any],
         headers: dict[str, str],
     ) -> Any:
-        prefill_url = headers.get(HEADER_PREFILLER_HOST_PORT)
+        prefill_url = headers.get(HEADER_PREFILLER_HOST_PORT) or headers.get(_DEPRECATED_PREFILLER_HEADER)
         prefill_pod_id = headers.get(HEADER_PREFILL_POD, "prefill-unknown")
         is_stream = bool(payload.get("stream", False))
 
@@ -69,17 +82,13 @@ class RoutingSidecar:
             "decode_pod_id": self.decode_pod_id,
         }
 
-        async with httpx.AsyncClient(timeout=self.timeout_s) as client:
-            p1_resp = await client.post(
-                f"{prefill_url.rstrip('/')}{endpoint_path}",
-                json=phase1_payload,
+        p1_resp = await self.client.post(f"{prefill_url.rstrip('/')}{endpoint_path}", json=phase1_payload)
+        if p1_resp.status_code != 200:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Phase 1 prefill failed ({p1_resp.status_code}): {p1_resp.text}",
             )
-            if p1_resp.status_code != 200:
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"Phase 1 prefill failed ({p1_resp.status_code}): {p1_resp.text}",
-                )
-            p1_data = p1_resp.json()
+        p1_data = p1_resp.json()
 
         kv_transfer_params = p1_data.get("kv_transfer_params")
         if not kv_transfer_params:
@@ -105,17 +114,21 @@ class RoutingSidecar:
     ) -> Any:
         url = f"{self.local_decode_url}{endpoint_path}"
         if not stream:
-            async with httpx.AsyncClient(timeout=self.timeout_s) as client:
-                resp = await client.post(url, json=payload)
-                return JSONResponse(content=resp.json(), status_code=resp.status_code)
+            resp = await self.client.post(url, json=payload)
+            return JSONResponse(content=resp.json(), status_code=resp.status_code)
 
-        async def _stream_proxy() -> AsyncIterator[bytes]:
-            async with (
-                httpx.AsyncClient(timeout=self.timeout_s) as client,
-                client.stream("POST", url, json=payload) as resp,
-            ):
-                async for chunk in resp.aiter_bytes():
+        upstream = await self.client.send(self.client.build_request("POST", url, json=payload), stream=True)
+        if upstream.status_code != 200:
+            body = await upstream.aread()
+            await upstream.aclose()
+            return Response(content=body, status_code=upstream.status_code, media_type="application/json")
+
+        async def _stream_proxy() -> Any:
+            try:
+                async for chunk in upstream.aiter_bytes():
                     yield chunk
+            finally:
+                await upstream.aclose()
 
         return StreamingResponse(_stream_proxy(), media_type="text/event-stream")
 

@@ -6,10 +6,18 @@ In paged attention (vLLM / SGLang / llm-d), KV tensors are stored in fixed-size 
 EVERY preceding token 0..(i*B - 1), NOT just the tokens inside block i. Therefore, block keys
 MUST be chained hashes:
 
-    h_0 = SHA256(namespace || lora_id || block_tokens[0])
+    h_0 = SHA256(SHA256(namespace || lora_id) || block_tokens[0])
     h_i = SHA256(h_{i-1} || block_tokens[i])
 
 If even one token differs in block 0, every downstream block hash diverges automatically.
+
+The seed (`namespace`) must identify everything that changes the *values* of the KV tensors
+for identical tokens: model weights (name + revision) and the LoRA adapter. Otherwise a v1
+pod and a v2 pod would publish identical block keys for different tensors and the index (or
+a KV transfer) could hand v1 KV to a v2 pod. `kv_namespace()` builds that seed; every pod
+hashes with its own namespace and the EPP hashes per candidate pod's namespace.
+(vLLM itself seeds with a per-process `NONE_HASH` and adds LoRA / multimodal / cache-salt
+"extra keys"; llm-d's indexer keys entries by model name. Same idea, different encoding.)
 """
 
 from __future__ import annotations
@@ -18,6 +26,8 @@ import hashlib
 import re
 from collections.abc import Sequence
 from typing import Protocol
+
+import numpy as np
 
 DEFAULT_BLOCK_SIZE = 16
 
@@ -36,28 +46,66 @@ class Tokenizer:
     gives realistic ~3.5-4.5 chars/token ratios and exact reproducibility across EPP & workers.
     """
 
+    _piece_ids: dict[str, int] = {}  # memo of a pure function, shared by all instances
+
     def __init__(self, backend_tokenizer: TokenizerProtocol | None = None) -> None:
         self._backend = backend_tokenizer
+
+    @classmethod
+    def _piece_id(cls, piece: str) -> int:
+        tid = cls._piece_ids.get(piece)
+        if tid is None:
+            # Stable 32-bit token ID per piece so EPP and all workers compute identical IDs
+            tid = int.from_bytes(hashlib.blake2b(piece.encode("utf-8"), digest_size=4).digest(), "big")
+            if len(cls._piece_ids) < 500_000:
+                cls._piece_ids[piece] = tid
+        return tid
 
     def encode(self, text: str) -> list[int]:
         if self._backend is not None:
             return list(self._backend.encode(text))
         if not text:
             return []
-        pieces = _TOKEN_PATTERN.findall(text)
-        # Stable 32-bit token ID per piece so EPP and all workers compute identical IDs
-        return [
-            int.from_bytes(hashlib.blake2b(p.encode("utf-8"), digest_size=4).digest(), "big")
-            for p in pieces
-        ]
+        return [self._piece_id(p) for p in _TOKEN_PATTERN.findall(text)]
 
 
 _DEFAULT_TOKENIZER = Tokenizer()
 
 
+def kv_namespace(model_name: str, model_revision: str = "", lora_id: str = "") -> str:
+    """Hash seed identifying the KV tensor *values*: model weights + revision (+ LoRA)."""
+    base = f"{model_name}@{model_revision}" if model_revision else model_name
+    return f"{base}:{lora_id}" if lora_id else base
+
+
 def estimate_tokens(text: str, tokenizer: Tokenizer | None = None) -> int:
     tok = tokenizer or _DEFAULT_TOKENIZER
     return len(tok.encode(text))
+
+
+class ChainedBlockHasher:
+    """Incremental chained block hasher: `extend()` hashes only newly completed blocks."""
+
+    def __init__(
+        self, *, block_size: int = DEFAULT_BLOCK_SIZE, namespace: str = "default", lora_id: str = ""
+    ) -> None:
+        if block_size <= 0:
+            raise ValueError("block_size must be positive")
+        self.block_size = block_size
+        self._parent = hashlib.sha256(f"{namespace}:{lora_id}".encode()).digest()
+        self.hashes: list[str] = []
+
+    def extend(self, token_ids: Sequence[int]) -> list[str]:
+        b = self.block_size
+        while (len(self.hashes) + 1) * b <= len(token_ids):
+            start = len(self.hashes) * b
+            hasher = hashlib.sha256()
+            hasher.update(self._parent)
+            # 8-byte big-endian per token (same bytes as int.to_bytes(8, "big")), vectorised.
+            hasher.update(np.asarray(token_ids[start : start + b], dtype=">u8").tobytes())
+            self._parent = hasher.digest()
+            self.hashes.append(self._parent.hex()[:24])
+        return self.hashes
 
 
 def compute_chained_block_hashes(
@@ -72,27 +120,8 @@ def compute_chained_block_hashes(
     Partial trailing blocks (< block_size tokens) are excluded from prefix caching,
     matching vLLM's Automatic Prefix Caching (APC) behavior.
     """
-    if block_size <= 0:
-        raise ValueError("block_size must be positive")
-
-    num_full_blocks = len(token_ids) // block_size
-    if num_full_blocks == 0:
-        return []
-
-    hashes: list[str] = []
-    parent_digest = hashlib.sha256(f"{namespace}:{lora_id}".encode()).digest()
-
-    for block_idx in range(num_full_blocks):
-        start = block_idx * block_size
-        block_slice = token_ids[start : start + block_size]
-        hasher = hashlib.sha256()
-        hasher.update(parent_digest)
-        for tid in block_slice:
-            hasher.update(int(tid).to_bytes(8, "big", signed=False))
-        parent_digest = hasher.digest()
-        hashes.append(parent_digest.hex()[:24])
-
-    return hashes
+    hasher = ChainedBlockHasher(block_size=block_size, namespace=namespace, lora_id=lora_id)
+    return list(hasher.extend(token_ids))
 
 
 def approx_prefix_chunks(

@@ -1,8 +1,12 @@
-"""Milestone 4 tests: Online Latency Predictor, Stratified Bucketing, Hetero GPU & Fallback."""
+"""Online latency predictor: stratified buffer, exact GBDT, hetero routing, fallback, off-loop training."""
 
 from __future__ import annotations
 
+import asyncio
+import time
+
 import numpy as np
+import pytest
 
 from llmd_lite.epp.scorers import (
     HealthyPodFilter,
@@ -13,6 +17,7 @@ from llmd_lite.epp.scorers import (
 )
 from llmd_lite.predictor.online_predictor import (
     LatencyFeatures,
+    NumpyGBDT,
     OnlineLatencyPredictor,
     StratifiedReplayBuffer,
 )
@@ -23,108 +28,80 @@ from llmd_lite.protocol.types import (
     PodSnapshot,
     PodSpec,
 )
-from llmd_lite.workers.gpu_profiles import (
-    compute_decode_tpot_ms,
-    compute_prefill_ms,
-    get_gpu_profile,
-)
+from llmd_lite.workers.gpu_profiles import decode_step_ms, get_gpu_profile, prefill_ms
+
+
+def _truth(gpu: GpuProfileName, n: int, running: int) -> tuple[float, float]:
+    hw = get_gpu_profile(gpu)
+    m = hw.default_model
+    ttft = prefill_ms(hw, m, uncached_tokens=n) + running * decode_step_ms(hw, m, batch_size=running + 1, avg_ctx=n)
+    return ttft, decode_step_ms(hw, m, batch_size=running + 1, avg_ctx=n)
 
 
 def test_stratified_replay_buffer_preserves_rare_buckets() -> None:
     buf = StratifiedReplayBuffer(max_per_bucket=5)
-    # Flood 50 short idle H100 samples
     for _ in range(50):
-        buf.add(
-            LatencyFeatures(
-                prompt_tokens=32,
-                uncached_prompt_tokens=32,
-                running_reqs=0,
-                gpu_profile=GpuProfileName.H100_SXM,
-            ),
-            10.0,
-            5.0,
-        )
-    # Add 2 rare xlarge heavy L40S samples
+        buf.add(LatencyFeatures(prompt_tokens=32, uncached_prompt_tokens=32), 10.0, 5.0)
     for _ in range(2):
         buf.add(
-            LatencyFeatures(
-                prompt_tokens=3000,
-                uncached_prompt_tokens=3000,
-                running_reqs=8,
-                gpu_profile=GpuProfileName.L40S,
-            ),
+            LatencyFeatures(prompt_tokens=3000, uncached_prompt_tokens=3000, running_reqs=8, gpu_profile=GpuProfileName.L40S),
             900.0,
             45.0,
         )
     counts = buf.bucket_counts()
-    assert counts["h100_sxm/short/idle"] == 5  # Bounded!
-    assert counts["l40s/xlarge/heavy"] == 2  # Preserved!
+    assert counts["h100_sxm/short/idle"] == 5
+    assert counts["l40s/xlarge/heavy"] == 2
 
 
-def test_online_predictor_trains_avoids_hetero_trap_and_falls_back() -> None:
-    pred = OnlineLatencyPredictor(min_train_samples=16, retrain_every=12)
+def test_numpy_gbdt_finds_exact_split() -> None:
+    x = np.arange(40, dtype=float).reshape(-1, 1)
+    y = np.where(x[:, 0] > 22.5, 100.0, 1.0)
+    model = NumpyGBDT(n_estimators=8, max_depth=1, learning_rate=1.0).fit(x, y)
+    assert model.predict_one(np.array([22.0])) == pytest.approx(1.0)
+    assert model.predict_one(np.array([23.0])) == pytest.approx(100.0)
 
-    # 1. Cold start uses heuristic fallback
-    cold = pred.predict(
-        LatencyFeatures(
-            prompt_tokens=1024,
-            uncached_prompt_tokens=1024,
-            gpu_profile=GpuProfileName.H100_SXM,
-        )
-    )
-    assert cold.source == "heuristic_fallback"
 
-    # 2. Online training across H100 and L40S
+def test_online_predictor_learns_hetero_hardware_and_falls_back() -> None:
+    pred = OnlineLatencyPredictor(min_train_samples=16, retrain_every=12, background_training=False)
+    assert pred.predict(LatencyFeatures(prompt_tokens=1024, uncached_prompt_tokens=1024)).source == "heuristic_fallback"
     rng = np.random.default_rng(19)
-    for _ in range(100):
+    for _ in range(150):
         gpu = GpuProfileName.H100_SXM if rng.random() < 0.5 else GpuProfileName.L40S
-        prof = get_gpu_profile(gpu)
         n = int(rng.choice([64, 256, 1024, 2048]))
         run = int(rng.integers(0, 4))
-        ttft = compute_prefill_ms(prof, uncached_tokens=n, concurrent_prefills=run + 1)
-        tpot = compute_decode_tpot_ms(prof, active_batch_size=run + 1, active_kv_tokens=n)
-        pred.observe(
-            LatencyFeatures(
-                prompt_tokens=n,
-                uncached_prompt_tokens=n,
-                running_reqs=run,
-                active_tokens=n,
-                gpu_profile=gpu,
-            ),
-            ttft,
-            tpot,
-        )
-
+        ttft, tpot = _truth(gpu, n, run)
+        pred.observe(LatencyFeatures(prompt_tokens=n, uncached_prompt_tokens=n, running_reqs=run, gpu_profile=gpu), ttft, tpot)
     assert pred.model_version >= 1
-
-    # 3. LatencyScorer picks busy H100 (1 running) over idle L40S for heavy prompt
     pods = [
-        PodSnapshot(
-            spec=PodSpec(pod_id="h100-0", url="http://h100", gpu_profile=GpuProfileName.H100_SXM),
-            metrics=PodMetrics(num_requests_running=1, active_tokens=256),
-        ),
-        PodSnapshot(
-            spec=PodSpec(pod_id="l40s-0", url="http://l40s", gpu_profile=GpuProfileName.L40S),
-            metrics=PodMetrics(num_requests_running=0, active_tokens=0),
-        ),
+        PodSnapshot(spec=PodSpec(pod_id="h100", url="http://h", gpu_profile=GpuProfileName.H100_SXM), metrics=PodMetrics(num_requests_running=1)),
+        PodSnapshot(spec=PodSpec(pod_id="l40s", url="http://l", gpu_profile=GpuProfileName.L40S), metrics=PodMetrics()),
     ]
-    pipe = SchedulerPipeline(
-        filters=[HealthyPodFilter()],
-        scorers=[WeightedScorer(LatencyScorer(pred), weight=1.0)],
-        picker=MaxScorePicker(),
-    )
+    pipe = SchedulerPipeline(filters=[HealthyPodFilter()], scorers=[WeightedScorer(LatencyScorer(pred))], picker=MaxScorePicker())
     res = pipe.schedule(pods, ExtProcRequestArrival(prompt="heavy context " * 600, max_tokens=64))
-    assert res is not None
-    assert res.pod.pod_id == "h100-0"
-    assert res.context.predictions["h100-0"].ttft_ms < res.context.predictions["l40s-0"].ttft_ms
-
-    # 4. Fault fallback when predictor is unavailable
+    assert res is not None and res.pod.pod_id == "h100"
     pred.unavailable = True
-    fb = pred.predict(
-        LatencyFeatures(
-            prompt_tokens=512,
-            uncached_prompt_tokens=512,
-            gpu_profile=GpuProfileName.L40S,
-        )
-    )
-    assert fb.source == "heuristic_fallback"
+    assert pred.predict(LatencyFeatures(prompt_tokens=512, uncached_prompt_tokens=512)).source == "heuristic_fallback"
+
+
+@pytest.mark.asyncio
+async def test_retraining_runs_off_the_event_loop() -> None:
+    pred = OnlineLatencyPredictor(min_train_samples=16, retrain_every=4, max_per_bucket=4000)
+    rng = np.random.default_rng(3)
+    feats = [
+        LatencyFeatures(prompt_tokens=int(n), uncached_prompt_tokens=int(n), running_reqs=int(r))
+        for n, r in zip(rng.integers(16, 4096, 3000), rng.integers(0, 16, 3000), strict=True)
+    ]
+    for f in feats[:-1]:
+        pred.buffer.add(f, float(f.prompt_tokens) / 10, 7.0)
+    t0 = time.perf_counter()
+    pred.observe(feats[-1], 1.0, 7.0)  # triggers the first (large) fit
+    observe_ms = (time.perf_counter() - t0) * 1000
+    assert pred.training_in_progress
+    ticks = 0
+    while pred.training_in_progress:
+        ticks += 1
+        await asyncio.sleep(0.001)
+    await pred.wait_idle()
+    assert observe_ms < 50 and ticks > 1  # loop kept running while the fit happened
+    assert pred.model_version == 1
+    assert pred.predict(feats[0]).source in ("gbdt", "xgboost")

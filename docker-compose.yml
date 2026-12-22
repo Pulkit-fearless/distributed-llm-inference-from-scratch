@@ -12,7 +12,7 @@ services:
       - --advertise-host=prefill-0
       - --port=8001
       - --zmq-port=5551
-      - --time-scale=0.1
+      - --time-scale=1.0
     ports:
       - "8001:8001"
       - "5551:5551"
@@ -30,7 +30,7 @@ services:
       - --advertise-host=decode-0
       - --port=8002
       - --zmq-port=5552
-      - --time-scale=0.1
+      - --time-scale=1.0
     ports:
       - "8002:8002"
       - "5552:5552"

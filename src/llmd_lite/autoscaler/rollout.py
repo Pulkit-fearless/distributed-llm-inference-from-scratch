@@ -1,4 +1,10 @@
-"""Milestone 6: `DisaggregatedSet`-Style Lockstep Revision Rollout Controller & Screener.
+"""Lockstep P/D revision rollout: a simplified model of LWS `DisaggregatedSet` + rollout screener.
+
+Upstream: `DisaggregatedSet` is a Kubernetes SIG Apps / LeaderWorkerSet API that rolls all
+roles of a P/D (or wide-EP) topology as one versioned slice, and the llm-d Router's rollout
+screener keeps requests from pairing roles of different revisions (the selected revision is
+carried between phases in `x-llm-d-disagg-revision`). This module models only the routing
+invariant and a weighted canary split; it does not create pods, slices or LWS objects.
 
 First principles:
 Why is a naive Kubernetes Deployment rolling update catastrophic for P/D disaggregation?

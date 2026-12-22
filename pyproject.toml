@@ -1,7 +1,7 @@
 [project]
 name = "llmd-lite"
 version = "0.1.0"
-description = "From-scratch Python implementation of llm-d distributed LLM inference serving with live MLX (Apple Silicon) and calibrated GPU cluster simulation."
+description = "From-scratch Python implementation of llm-d distributed LLM inference serving with live MLX (Apple Silicon) and a roofline iteration-level GPU cluster simulator."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

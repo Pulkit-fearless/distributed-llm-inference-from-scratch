@@ -1,29 +1,70 @@
-"""Calibrated GPU hardware profiles and physics latency models.
+"""Hardware/model specs and a roofline step-time model for one continuous-batching iteration.
 
-First principles:
-LLM inference splits into two radically different hardware regimes:
-1. Prefill (compute-bound): processes all N uncached prompt tokens in parallel.
-   - Linear projections / FFN scale as O(N).
-   - Self-attention scales as O(N * (N + C)) where C is cached prefix length, so at long
-     contexts the quadratic term dominates compute.
-   - Tensor parallelism (TP) divides compute by tp_size but adds 2 AllReduce collectives
-     per transformer layer.
-2. Decode (memory-bandwidth-bound): generates 1 token per step per active request, reading
-   all model weights + active KV cache from HBM on every step.
-   - Time per output token (TPOT) is dominated by (weight_bytes + kv_bytes_read) / HBM_BW.
-   - As batch size (running_reqs) grows, decode stays roughly flat until compute saturation,
-     while KV bytes read grows linearly with total active context.
-3. KV Transfer (P -> D disaggregation): moving KV tensors from Prefill to Decode scales as
-   `kv_bytes / link_bandwidth + base_rtt`.
-   - Over 400 Gbps RDMA (~50 GB/s), transferring 2K tokens takes ~1-3 ms (win!).
-   - Over 10-25 Gbps TCP (~1.25-3.1 GB/s), transfer can exceed prefill savings on short prompts!
+First principles
+----------------
+A transformer serving engine runs *iterations*. In each iteration one forward pass processes
+every scheduled token of every running sequence: prompt-chunk tokens (prefill) and one token
+per decoding sequence. The time of that forward pass is bounded by the slower of two
+resources (a roofline):
+
+    compute_s = FLOPs / (peak_flops * MFU)
+        FLOPs = 2 * params * new_tokens                      (all linear layers)
+              + 4 * n_layers * d_model * sum(attended ctx)   (QK^T and AV)
+    memory_s  = bytes / (peak_bw * MBU)
+        bytes = weight_bytes                                  (read once per iteration)
+              + kv_bytes_per_token * (KV read by attention + KV written)
+
+    step_ms   = 1000 * max(compute_s, memory_s) / tp + overhead_ms (+ TP all-reduce latency)
+
+Consequences that the old per-request formulas had to hard-code now *emerge*:
+  * a decode-only batch is memory-bound (weights + KV reads), so TPOT is ~flat in batch size
+    until compute catches up;
+  * a step that also carries a 2,048-token prompt chunk becomes compute-bound and takes
+    several times longer, and every decoding sequence in that step waits for it — this is
+    prefill/decode interference, and the reason P/D disaggregation helps TPOT;
+  * k concurrent prompts share the same FLOPs budget, so they cannot finish faster than
+    k times one prompt (compute is conserved).
+
+What is assumed (not measured) and must be stated whenever results are quoted:
+  * `peak_tflops`, `hbm_bandwidth_gbs`: vendor spec sheets (dense FP16/BF16, no sparsity);
+  * `mfu`, `mbu`, `overhead_ms`: achievable-efficiency assumptions. For the M4 Pro profile
+    experiments/00_calibrate_roofline_mlx.py fits them to live MLX measurements (batch=1
+    only); the datacenter GPU values are assumptions, not calibrations.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 
 from llmd_lite.protocol.types import GpuProfileName
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    name: str
+    params: float  # parameters touched per token (active params for MoE)
+    n_layers: int
+    d_model: int
+    n_kv_heads: int
+    head_dim: int
+    bytes_per_param: float = 2.0
+    kv_bytes_per_elem: float = 2.0
+
+    @property
+    def weight_bytes(self) -> float:
+        return self.params * self.bytes_per_param
+
+    @property
+    def kv_bytes_per_token(self) -> float:
+        return 2 * self.n_layers * self.n_kv_heads * self.head_dim * self.kv_bytes_per_elem
+
+
+# Llama-3.1-8B (config.json: 32 layers, hidden 4096, 8 KV heads, head_dim 128) in BF16.
+LLAMA_3_8B = ModelSpec("Llama-3.1-8B", 8.03e9, 32, 4096, 8, 128)
+# Qwen2.5-1.5B-Instruct (28 layers, hidden 1536, 2 KV heads, head_dim 128); MLX 4-bit weights
+# with group-64 scales ~= 4.5 bits/param.
+QWEN_1_5B_4BIT = ModelSpec("Qwen2.5-1.5B-Instruct-4bit", 1.54e9, 28, 1536, 2, 128, bytes_per_param=4.5 / 8)
 
 
 @dataclass(frozen=True)
@@ -31,63 +72,52 @@ class GpuProfile:
     name: GpuProfileName
     display_name: str
     hbm_gb: float
-    hbm_bandwidth_gbps: float  # GB/s effective HBM bandwidth
-    fp16_tflops: float  # Effective FP16 tensor TFLOPS
-    allreduce_latency_ms: float  # Per-layer TP AllReduce overhead (NVLink vs PCIe)
-    rdma_bandwidth_gbps: float  # GB/s for RDMA/InfiniBand KV transfer
-    tcp_bandwidth_gbps: float  # GB/s for TCP/Ethernet KV transfer
-    # Calibrated model assumptions (default: 7B-8B FP16 or 70B TP8 proxy)
-    model_weights_gb: float = 14.0
-    kv_bytes_per_token: int = 131_072  # 128 KB/token (e.g. Llama-3-8B GQA FP16)
-    num_layers: int = 32
-    flops_per_token_linear: float = 1.6e10  # ~2 * params (8B) FLOPs per token
-    flops_per_token_attn_coeff: float = 2.0e6  # quadratic attention FLOPs coefficient
+    peak_tflops: float  # dense FP16/BF16 tensor peak (spec sheet)
+    hbm_bandwidth_gbs: float  # peak memory bandwidth (spec sheet)
+    mfu: float = 0.5  # ASSUMED achievable fraction of peak compute
+    mbu: float = 0.8  # ASSUMED achievable fraction of peak bandwidth
+    overhead_ms: float = 1.0  # ASSUMED per-iteration scheduling / launch overhead
+    allreduce_latency_ms: float = 0.01  # per all-reduce when tp > 1
+    pcie_gbs: float = 25.0  # host<->device copies (CPU-tier reloads)
+    rdma_gbs: float = 45.0  # ~400 Gb/s NIC
+    tcp_gbs: float = 2.5  # ~25 Gb/s TCP
+    default_model: ModelSpec = LLAMA_3_8B
 
 
 GPU_PROFILES: dict[GpuProfileName, GpuProfile] = {
     GpuProfileName.H100_SXM: GpuProfile(
-        name=GpuProfileName.H100_SXM,
-        display_name="NVIDIA H100 SXM (80GB)",
-        hbm_gb=80.0,
-        hbm_bandwidth_gbps=2600.0,  # ~78% of 3.35 TB/s peak
-        fp16_tflops=520.0,  # effective sustained MFU
-        allreduce_latency_ms=0.015,
-        rdma_bandwidth_gbps=45.0,  # ~400 Gbps InfiniBand/RoCE
-        tcp_bandwidth_gbps=2.5,  # ~25 Gbps TCP
-    ),
-    GpuProfileName.L40S: GpuProfile(
-        name=GpuProfileName.L40S,
-        display_name="NVIDIA L40S (48GB)",
-        hbm_gb=48.0,
-        hbm_bandwidth_gbps=680.0,  # ~79% of 864 GB/s GDDR6
-        fp16_tflops=160.0,  # ~3.2x slower than H100 SXM
-        allreduce_latency_ms=0.065,  # PCIe Gen4 AllReduce penalty
-        rdma_bandwidth_gbps=12.0,
-        tcp_bandwidth_gbps=1.25,  # 10 Gbps TCP
+        GpuProfileName.H100_SXM, "NVIDIA H100 SXM (80GB)", 80.0, 989.0, 3350.0
     ),
     GpuProfileName.A100_80G: GpuProfile(
-        name=GpuProfileName.A100_80G,
-        display_name="NVIDIA A100 SXM (80GB)",
-        hbm_gb=80.0,
-        hbm_bandwidth_gbps=1550.0,
-        fp16_tflops=220.0,
-        allreduce_latency_ms=0.025,
-        rdma_bandwidth_gbps=25.0,
-        tcp_bandwidth_gbps=2.0,
+        GpuProfileName.A100_80G, "NVIDIA A100 SXM (80GB)", 80.0, 312.0, 2039.0, rdma_gbs=25.0, tcp_gbs=2.0
     ),
+    GpuProfileName.L40S: GpuProfile(
+        GpuProfileName.L40S,
+        "NVIDIA L40S (48GB)",
+        48.0,
+        362.0,
+        864.0,
+        allreduce_latency_ms=0.05,
+        pcie_gbs=25.0,
+        rdma_gbs=12.0,
+        tcp_gbs=1.25,
+    ),
+    # Apple M4 Pro (20-core GPU, 48GB unified). Peak numbers are approximate; mfu/mbu/overhead
+    # are assumptions until fitted with experiments/00.
     GpuProfileName.M4_PRO: GpuProfile(
-        name=GpuProfileName.M4_PRO,
-        display_name="Apple M4 Pro (48GB Unified)",
-        hbm_gb=48.0,
-        hbm_bandwidth_gbps=273.0,
-        fp16_tflops=32.0,
+        GpuProfileName.M4_PRO,
+        "Apple M4 Pro (48GB unified)",
+        48.0,
+        9.2,
+        273.0,
+        mfu=0.5,
+        mbu=0.7,
+        overhead_ms=5.0,
         allreduce_latency_ms=0.0,
-        rdma_bandwidth_gbps=20.0,
-        tcp_bandwidth_gbps=2.5,
-        model_weights_gb=1.0,  # Qwen2.5-1.5B-4bit
-        kv_bytes_per_token=32_768,
-        num_layers=28,
-        flops_per_token_linear=3.0e9,
+        pcie_gbs=100.0,
+        rdma_gbs=10.0,
+        tcp_gbs=2.5,
+        default_model=QWEN_1_5B_4BIT,
     ),
 }
 
@@ -98,106 +128,76 @@ def get_gpu_profile(name: GpuProfileName | str) -> GpuProfile:
     return GPU_PROFILES[name]
 
 
-def compute_prefill_ms(
-    profile: GpuProfile,
+def with_calibration(profile: GpuProfile, *, mfu: float, mbu: float, overhead_ms: float) -> GpuProfile:
+    return replace(profile, mfu=mfu, mbu=mbu, overhead_ms=overhead_ms)
+
+
+def step_time_ms(
+    hw: GpuProfile,
+    model: ModelSpec,
+    work: Sequence[tuple[int, int]],
+    *,
+    tp_size: int = 1,
+    extra_bytes: float = 0.0,
+) -> float:
+    """Roofline time of one iteration.
+
+    `work` = [(new_tokens, ctx_before)] per scheduled sequence: a decoding sequence is
+    `(1, ctx)`, a prompt chunk is `(chunk_len, already_computed_len)`.
+    `extra_bytes` = host->device KV reloads performed in this iteration (over PCIe).
+    """
+    new_tokens = sum(n for n, _ in work)
+    if new_tokens <= 0:
+        return 0.0
+    tp = max(1, tp_size)
+    # Each new token at position p attends to p+1 positions.
+    attended = sum(n * c + n * (n + 1) / 2 for n, c in work)
+    flops = 2.0 * model.params * new_tokens + 4.0 * model.n_layers * model.d_model * attended
+    kv_read = sum(c + n for n, c in work) * model.kv_bytes_per_token
+    kv_write = new_tokens * model.kv_bytes_per_token
+    compute_s = flops / (hw.peak_tflops * 1e12 * hw.mfu * tp)
+    memory_s = (model.weight_bytes + kv_read + kv_write) / (hw.hbm_bandwidth_gbs * 1e9 * hw.mbu * tp)
+    reload_s = extra_bytes / (hw.pcie_gbs * 1e9) if extra_bytes > 0 else 0.0
+    comm_ms = 2.0 * model.n_layers * hw.allreduce_latency_ms if tp > 1 else 0.0
+    return 1000.0 * (max(compute_s, memory_s) + reload_s) + hw.overhead_ms + comm_ms
+
+
+def prefill_ms(
+    hw: GpuProfile,
+    model: ModelSpec,
     *,
     uncached_tokens: int,
     cached_tokens: int = 0,
     tp_size: int = 1,
-    concurrent_prefills: int = 1,
-    active_decode_reqs: int = 0,
-    p2p_pulled_tokens: int = 0,
-    cpu_reloaded_tokens: int = 0,
+    chunk_tokens: int = 2048,
 ) -> float:
-    """Physics-based prefill TTFT (ms) including O(N^2) attention, TP AllReduce, and tier reload."""
-    tp = max(1, tp_size)
-    n = max(1, uncached_tokens)
-    total_ctx = n + max(0, cached_tokens)
-
-    # Linear FFN/projections: O(N) + Quadratic attention: O(N * total_ctx)
-    linear_flops = n * profile.flops_per_token_linear
-    attn_flops = n * total_ctx * profile.flops_per_token_attn_coeff
-    effective_flops_per_ms = (profile.fp16_tflops * 1e12 / 1000.0) * (tp**0.92)
-    compute_ms = (linear_flops + attn_flops) / effective_flops_per_ms
-
-    # TP AllReduce overhead across layers (2 AllReduces per layer when tp > 1)
-    tp_comm_ms = (2.0 * profile.num_layers * profile.allreduce_latency_ms) if tp > 1 else 0.0
-
-    # Contention from concurrent prefills and co-located decode iterations (chunked prefill interference)
-    contention = 1.0 + 0.35 * max(0, concurrent_prefills - 1) + 0.12 * max(0, active_decode_reqs)
-
-    # Reloading cached blocks from local CPU RAM over PCIe Gen4 (~20 GB/s)
-    cpu_reload_ms = 0.0
-    if cpu_reloaded_tokens > 0:
-        cpu_bytes = cpu_reloaded_tokens * profile.kv_bytes_per_token
-        cpu_reload_ms = 0.4 + (cpu_bytes / (20.0 * 1e9)) * 1000.0
-
-    # Pulling cached blocks P2P from a peer's CPU RAM over RDMA/TCP
-    p2p_pull_ms = 0.0
-    if p2p_pulled_tokens > 0:
-        p2p_bytes = p2p_pulled_tokens * profile.kv_bytes_per_token
-        p2p_bw_bytes_s = max(profile.rdma_bandwidth_gbps * 0.5, 4.0) * 1e9
-        p2p_pull_ms = 1.2 + (p2p_bytes / p2p_bw_bytes_s) * 1000.0
-
-    base_launch_ms = 2.5
-    return base_launch_ms + (compute_ms + tp_comm_ms) * contention + cpu_reload_ms + p2p_pull_ms
+    """Isolated prefill time (one request, nothing else running), in budget-sized chunks."""
+    total, done = 0.0, cached_tokens
+    remaining = max(1, uncached_tokens)
+    while remaining > 0:
+        n = min(chunk_tokens, remaining)
+        total += step_time_ms(hw, model, [(n, done)], tp_size=tp_size)
+        done += n
+        remaining -= n
+    return total
 
 
-def compute_decode_tpot_ms(
-    profile: GpuProfile,
-    *,
-    active_batch_size: int,
-    active_kv_tokens: int,
-    tp_size: int = 1,
-    prefill_interference_tokens: int = 0,
-    wide_ep_all2all_ms: float = 0.0,
+def decode_step_ms(
+    hw: GpuProfile, model: ModelSpec, *, batch_size: int, avg_ctx: int, tp_size: int = 1
 ) -> float:
-    """Physics-based decode Time-Per-Output-Token (ms).
-
-    Decode is HBM-bandwidth-bound: every token step streams weights + active KV cache.
-    Co-located prefill tokens steal SMs and stall ongoing decode iterations (the core
-    motivation for Milestone 5 P/D Disaggregation!).
-    """
-    tp = max(1, tp_size)
-    batch = max(1, active_batch_size)
-    weights_bytes = (profile.model_weights_gb * 1e9) / tp
-    kv_read_bytes = max(1, active_kv_tokens) * profile.kv_bytes_per_token / tp
-    bw_bytes_per_ms = (profile.hbm_bandwidth_gbps * 1e9) / 1000.0
-
-    mem_ms = (weights_bytes + kv_read_bytes) / bw_bytes_per_ms
-    # Mild batch compute overhead + TP AllReduce per decode step
-    batch_overhead_ms = 0.35 * max(0, batch - 1)
-    tp_comm_ms = (profile.num_layers * profile.allreduce_latency_ms * 0.5) if tp > 1 else 0.0
-
-    # Prefill interference penalty (monolithic colocation stalls decode tokens!)
-    interference_ms = 0.0
-    if prefill_interference_tokens > 0:
-        interference_ms = (
-            prefill_interference_tokens
-            * profile.flops_per_token_linear
-            / (profile.fp16_tflops * 1e12 / 1000.0)
-            * 0.28
-        )
-
-    return 1.2 + mem_ms + batch_overhead_ms + tp_comm_ms + interference_ms + wide_ep_all2all_ms
+    """Iteration time of a decode-only batch (= TPOT seen by each sequence in it)."""
+    return step_time_ms(hw, model, [(1, avg_ctx)] * max(1, batch_size), tp_size=tp_size)
 
 
-def compute_kv_transfer_ms(
-    profile: GpuProfile,
-    *,
-    num_tokens: int,
-    transport: str = "rdma",
-) -> tuple[float, int]:
-    """Compute P -> D KV tensor transfer latency (ms) and payload size in bytes."""
-    kv_bytes = max(1, num_tokens) * profile.kv_bytes_per_token
+def kv_transfer_ms(
+    hw: GpuProfile, model: ModelSpec, *, num_tokens: int, transport: str = "rdma"
+) -> tuple[float, float]:
+    """P->D (or peer) KV transfer: `base_rtt + bytes / link_bandwidth`. Returns (ms, bytes)."""
+    kv_bytes = max(1, num_tokens) * model.kv_bytes_per_token
     if transport == "rdma":
-        bw_bytes_s = profile.rdma_bandwidth_gbps * 1e9
-        base_rtt_ms = 0.6
+        bw, rtt = hw.rdma_gbs, 0.05
     elif transport == "mlx_local":
-        bw_bytes_s = 30.0 * 1e9
-        base_rtt_ms = 0.5
+        bw, rtt = hw.pcie_gbs, 0.05
     else:  # tcp
-        bw_bytes_s = profile.tcp_bandwidth_gbps * 1e9
-        base_rtt_ms = 4.5
-    transfer_ms = base_rtt_ms + (kv_bytes / bw_bytes_s) * 1000.0
-    return transfer_ms, kv_bytes
+        bw, rtt = hw.tcp_gbs, 0.5
+    return rtt + kv_bytes / (bw * 1e9) * 1000.0, kv_bytes

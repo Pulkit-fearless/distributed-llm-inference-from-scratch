@@ -1,4 +1,10 @@
-"""Milestone 4: Online Latency Predictor (TTFT & TPOT) with Stratified Bucketing & Fallback.
+"""Online latency predictor (TTFT & TPOT) with stratified replay buffer and fallback.
+
+Upstream llm-d has a comparable (non-default) `latency-scorer` backed by an online-trained
+predictor (with XGBoost support). Training here never runs on the EPP event loop: `observe()`
+only appends to the buffer; when a refit is due, the fit runs in a worker thread
+(`asyncio.to_thread`) on a snapshot of the buffer and the new (ttft, tpot) model pair is
+swapped in with a single reference assignment, so `predict()` always sees a consistent pair.
 
 First principles:
 Queue depth alone lies in heterogeneous clusters (e.g., H100 + L40S) and under variable
@@ -15,6 +21,8 @@ prompt lengths:
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -110,47 +118,41 @@ class NumpyGBDT:
         self._init_pred: float = 0.0
         self._trees: list[_TreeNode] = []
 
+    def _best_split(self, X: np.ndarray, y: np.ndarray) -> tuple[int | None, float]:
+        """Exact best squared-error split via sorted prefix sums: O(n log n) per feature."""
+        n = len(y)
+        msl = self.min_samples_leaf
+        best_loss, best_feat, best_thresh = float("inf"), None, 0.0
+        tot, tot2 = float(y.sum()), float((y * y).sum())
+        left_n = np.arange(1, n, dtype=np.float64)
+        right_n = n - left_n
+        for f in range(X.shape[1]):
+            order = np.argsort(X[:, f], kind="stable")
+            xs, ys = X[order, f], y[order]
+            cs, cs2 = np.cumsum(ys)[:-1], np.cumsum(ys * ys)[:-1]
+            sse = (cs2 - cs * cs / left_n) + ((tot2 - cs2) - (tot - cs) ** 2 / right_n)
+            valid = xs[:-1] < xs[1:]
+            valid[: msl - 1] = False
+            if msl > 1:
+                valid[n - msl :] = False
+            if not valid.any():
+                continue
+            sse = np.where(valid, sse, np.inf)
+            i = int(np.argmin(sse))
+            if sse[i] < best_loss:
+                best_loss, best_feat, best_thresh = float(sse[i]), f, float((xs[i] + xs[i + 1]) / 2)
+        return best_feat, best_thresh
+
     def _fit_tree(self, X: np.ndarray, y: np.ndarray, depth: int) -> _TreeNode:
         if depth >= self.max_depth or len(y) < 2 * self.min_samples_leaf or float(np.var(y)) < 1e-8:
             return _TreeNode(value=float(np.mean(y)))
-
-        best_loss = float("inf")
-        best_feat: int | None = None
-        best_thresh = 0.0
-        n_samples, n_features = X.shape
-
-        for f in range(n_features):
-            col = X[:, f]
-            uniq = np.unique(col)
-            if len(uniq) <= 1:
-                continue
-            # Evaluate up to 12 quantile thresholds per feature for speed
-            if len(uniq) > 12:
-                thresholds = np.quantile(uniq, np.linspace(0.1, 0.9, 10))
-            else:
-                thresholds = (uniq[:-1] + uniq[1:]) * 0.5
-
-            for t in thresholds:
-                left_mask = col <= t
-                n_left = int(np.sum(left_mask))
-                n_right = n_samples - n_left
-                if n_left < self.min_samples_leaf or n_right < self.min_samples_leaf:
-                    continue
-                y_left = y[left_mask]
-                y_right = y[~left_mask]
-                loss = float(np.var(y_left) * n_left + np.var(y_right) * n_right)
-                if loss < best_loss:
-                    best_loss = loss
-                    best_feat = f
-                    best_thresh = float(t)
-
-        if best_feat is None:
+        feat, thresh = self._best_split(X, y)
+        if feat is None:
             return _TreeNode(value=float(np.mean(y)))
-
-        left_mask = X[:, best_feat] <= best_thresh
+        left_mask = X[:, feat] <= thresh
         return _TreeNode(
-            feature_idx=best_feat,
-            threshold=best_thresh,
+            feature_idx=feat,
+            threshold=thresh,
             left=self._fit_tree(X[left_mask], y[left_mask], depth + 1),
             right=self._fit_tree(X[~left_mask], y[~left_mask], depth + 1),
         )
@@ -159,13 +161,21 @@ class NumpyGBDT:
     def _predict_node(node: _TreeNode, x: np.ndarray) -> float:
         cur = node
         while cur.feature_idx is not None:
-            if x[cur.feature_idx] <= cur.threshold:
-                assert cur.left is not None
-                cur = cur.left
-            else:
-                assert cur.right is not None
-                cur = cur.right
+            nxt = cur.left if x[cur.feature_idx] <= cur.threshold else cur.right
+            assert nxt is not None
+            cur = nxt
         return cur.value
+
+    @classmethod
+    def _predict_many(cls, node: _TreeNode, X: np.ndarray) -> np.ndarray:
+        if node.feature_idx is None:
+            return np.full(len(X), node.value)
+        assert node.left is not None and node.right is not None
+        out = np.empty(len(X))
+        mask = X[:, node.feature_idx] <= node.threshold
+        out[mask] = cls._predict_many(node.left, X[mask])
+        out[~mask] = cls._predict_many(node.right, X[~mask])
+        return out
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> NumpyGBDT:
         self._init_pred = float(np.mean(y))
@@ -177,8 +187,7 @@ class NumpyGBDT:
                 break
             tree = self._fit_tree(X, residuals, 0)
             self._trees.append(tree)
-            step = np.array([self._predict_node(tree, row) for row in X], dtype=np.float64)
-            preds += self.learning_rate * step
+            preds += self.learning_rate * self._predict_many(tree, X)
         return self
 
     def predict_one(self, x: np.ndarray) -> float:
@@ -255,14 +264,18 @@ class OnlineLatencyPredictor:
         retrain_every: int = 12,
         max_per_bucket: int = 64,
         prefer_xgboost: bool = True,
+        background_training: bool = True,
     ) -> None:
         self.min_train_samples = max(4, min_train_samples)
         self.retrain_every = max(1, retrain_every)
         self.buffer = StratifiedReplayBuffer(max_per_bucket=max_per_bucket)
         self._use_xgboost = prefer_xgboost and XGBOOST_AVAILABLE
+        self.background_training = background_training
 
-        self._ttft_model: Any = None
-        self._tpot_model: Any = None
+        # (ttft_model, tpot_model) swapped atomically as one tuple
+        self._models: tuple[Any, Any] | None = None
+        self._train_task: asyncio.Task[None] | None = None
+        self._retrain_pending = False
         self.model_version = 0
         self._samples_since_fit = 0
         self._last_fit_ts: float = 0.0
@@ -287,19 +300,21 @@ class OnlineLatencyPredictor:
         )
 
     def predict(self, features: LatencyFeatures) -> LatencyPrediction:
-        if self.unavailable or self._ttft_model is None or self._tpot_model is None:
+        models = self._models
+        if self.unavailable or models is None:
             return self.heuristic_predict(features)
+        ttft_model, tpot_model = models
 
         try:
             vec = features.to_vector()
             if self._use_xgboost:
                 x2d = vec.reshape(1, -1)
-                ttft = float(self._ttft_model.predict(x2d)[0])
-                tpot = float(self._tpot_model.predict(x2d)[0])
+                ttft = float(ttft_model.predict(x2d)[0])
+                tpot = float(tpot_model.predict(x2d)[0])
                 src = "xgboost"
             else:
-                ttft = self._ttft_model.predict_one(vec)
-                tpot = self._tpot_model.predict_one(vec)
+                ttft = ttft_model.predict_one(vec)
+                tpot = tpot_model.predict_one(vec)
                 src = "gbdt"
             return LatencyPrediction(
                 ttft_ms=round(max(1.0, ttft), 3),
@@ -321,33 +336,76 @@ class OnlineLatencyPredictor:
         self._samples_since_fit += 1
 
         if len(self.buffer) >= self.min_train_samples and (
-            self._ttft_model is None or self._samples_since_fit >= self.retrain_every
+            self._models is None or self._samples_since_fit >= self.retrain_every
         ):
+            self._schedule_retrain()
+
+    @property
+    def training_in_progress(self) -> bool:
+        return self._train_task is not None and not self._train_task.done()
+
+    def _schedule_retrain(self) -> None:
+        if self.training_in_progress:
+            self._retrain_pending = True
+            return
+        loop: asyncio.AbstractEventLoop | None
+        try:
+            loop = asyncio.get_running_loop() if self.background_training else None
+        except RuntimeError:
+            loop = None
+        if loop is None:
             self.retrain()
+            return
+        X, y_ttft, y_tpot = self.buffer.dataset()  # snapshot copy; the fit never sees mutation
+        self._samples_since_fit = 0
+        self._train_task = loop.create_task(self._train_in_thread(X, y_ttft, y_tpot))
+
+    async def _train_in_thread(self, X: np.ndarray, y_ttft: np.ndarray, y_tpot: np.ndarray) -> None:
+        try:
+            models = await asyncio.to_thread(self._fit, X, y_ttft, y_tpot)
+            self._install(models)
+        finally:
+            if self._retrain_pending:
+                self._retrain_pending = False
+                self._schedule_after_current()
+
+    def _schedule_after_current(self) -> None:
+        with contextlib.suppress(RuntimeError):
+            loop = asyncio.get_running_loop()
+            X, y_ttft, y_tpot = self.buffer.dataset()
+            self._samples_since_fit = 0
+            self._train_task = loop.create_task(self._train_in_thread(X, y_ttft, y_tpot))
+
+    async def wait_idle(self) -> None:
+        while self.training_in_progress:
+            assert self._train_task is not None
+            with contextlib.suppress(Exception):
+                await self._train_task
+
+    def _fit(self, X: np.ndarray, y_ttft: np.ndarray, y_tpot: np.ndarray) -> tuple[Any, Any]:
+        if self._use_xgboost and xgb is not None:
+            m_ttft = xgb.XGBRegressor(n_estimators=32, max_depth=4, learning_rate=0.15, verbosity=0)
+            m_tpot = xgb.XGBRegressor(n_estimators=32, max_depth=4, learning_rate=0.15, verbosity=0)
+            m_ttft.fit(X, y_ttft)
+            m_tpot.fit(X, y_tpot)
+            return m_ttft, m_tpot
+        return (
+            NumpyGBDT(n_estimators=24, max_depth=3, learning_rate=0.18).fit(X, y_ttft),
+            NumpyGBDT(n_estimators=24, max_depth=3, learning_rate=0.18).fit(X, y_tpot),
+        )
+
+    def _install(self, models: tuple[Any, Any]) -> None:
+        self._models = models  # single reference assignment = atomic swap
+        self.model_version += 1
+        self._last_fit_ts = time.time()
 
     def retrain(self) -> bool:
+        """Synchronous refit (used when no event loop is running, e.g. offline scripts)."""
         X, y_ttft, y_tpot = self.buffer.dataset()
         if len(X) < self.min_train_samples:
             return False
-
-        if self._use_xgboost and xgb is not None:
-            m_ttft = xgb.XGBRegressor(
-                n_estimators=32, max_depth=4, learning_rate=0.15, verbosity=0
-            )
-            m_tpot = xgb.XGBRegressor(
-                n_estimators=32, max_depth=4, learning_rate=0.15, verbosity=0
-            )
-            m_ttft.fit(X, y_ttft)
-            m_tpot.fit(X, y_tpot)
-        else:
-            m_ttft = NumpyGBDT(n_estimators=24, max_depth=3, learning_rate=0.18).fit(X, y_ttft)
-            m_tpot = NumpyGBDT(n_estimators=24, max_depth=3, learning_rate=0.18).fit(X, y_tpot)
-
-        self._ttft_model = m_ttft
-        self._tpot_model = m_tpot
-        self.model_version += 1
         self._samples_since_fit = 0
-        self._last_fit_ts = time.time()
+        self._install(self._fit(X, y_ttft, y_tpot))
         return True
 
     def stats(self) -> dict[str, Any]:
@@ -355,6 +413,7 @@ class OnlineLatencyPredictor:
             "backend": "xgboost" if self._use_xgboost else "gbdt",
             "unavailable": self.unavailable,
             "model_version": self.model_version,
+            "training_in_progress": self.training_in_progress,
             "buffer_size": len(self.buffer),
             "total_observed": self.buffer.total_observed,
             "buckets": self.buffer.bucket_counts(),

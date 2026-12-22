@@ -1,8 +1,14 @@
-"""Endpoint Picker (EPP): Data Layer, KV Indexers, Flow Control, Scorers, Disagg, RPC Server."""
+"""Endpoint Picker (EPP): data layer, KV indexers, flow control, scorers, P/D, RPC server."""
 
 from llmd_lite.epp.data_layer import DataLayer, parse_prometheus_metrics
 from llmd_lite.epp.disagg import DisaggDecider, DisaggDeciderConfig, DisaggProfileHandler
-from llmd_lite.epp.flow_control import FlowController, SaturationConfig, SaturationDetector
+from llmd_lite.epp.flow_control import (
+    AdmitResult,
+    FlowController,
+    Lease,
+    SaturationConfig,
+    SaturationDetector,
+)
 from llmd_lite.epp.kv_index import (
     TIER_WEIGHTS,
     ApproximatePrefixIndexer,
@@ -12,9 +18,11 @@ from llmd_lite.epp.kv_index import (
 )
 from llmd_lite.epp.scorers import (
     CapacityFilter,
+    DPRankScorer,
     HealthyPodFilter,
     KVUtilScorer,
     LatencyScorer,
+    LeastRequestScorer,
     MaxScorePicker,
     NoHitLRUScorer,
     PodFilter,
@@ -22,8 +30,10 @@ from llmd_lite.epp.scorers import (
     PodScorer,
     PrefixCacheScorer,
     QueueDepthScorer,
+    RandomPicker,
     RevisionLockstepFilter,
     RoleFilter,
+    RoundRobinPicker,
     ScheduleResult,
     SchedulerPipeline,
     SchedulingContext,
@@ -31,13 +41,14 @@ from llmd_lite.epp.scorers import (
     TokenLoadScorer,
     WeightedRandomPicker,
     WeightedScorer,
-    WideEPRankScorer,
 )
 from llmd_lite.epp.server import EndpointPicker, create_epp_app
 
 __all__ = [
+    "AdmitResult",
     "ApproximatePrefixIndexer",
     "CapacityFilter",
+    "DPRankScorer",
     "DataLayer",
     "DisaggDecider",
     "DisaggDeciderConfig",
@@ -48,6 +59,8 @@ __all__ = [
     "KVIndexBase",
     "KVUtilScorer",
     "LatencyScorer",
+    "Lease",
+    "LeastRequestScorer",
     "MaxScorePicker",
     "NoHitLRUScorer",
     "PodFilter",
@@ -57,8 +70,10 @@ __all__ = [
     "PrefixCacheScorer",
     "PrefixMatch",
     "QueueDepthScorer",
+    "RandomPicker",
     "RevisionLockstepFilter",
     "RoleFilter",
+    "RoundRobinPicker",
     "SaturationConfig",
     "SaturationDetector",
     "ScheduleResult",
@@ -69,7 +84,6 @@ __all__ = [
     "TokenLoadScorer",
     "WeightedRandomPicker",
     "WeightedScorer",
-    "WideEPRankScorer",
     "create_epp_app",
     "parse_prometheus_metrics",
 ]

@@ -1,35 +1,36 @@
-"""Milestone 5: P/D Disaggregation Profile Handler & Decider.
+"""P/D disaggregation: decode-first profile handler + prefix-based P/D decider.
 
-First principles:
-In P/D disaggregation, why does `llm-d`'s `disagg-profile-handler` pick **Decode first**?
-1. Decode holds the request for the entire autoregressive generation (tens to thousands of
-   tokens), so Decode placement determines TPOT and long-lived KV occupancy.
-2. Once the best Decode pod is selected, the **Decider** inspects whether that Decode pod
-   *already* caches enough of the prompt's prefix blocks (or whether the uncached prompt is
-   so short that paying P -> D KV transfer latency costs more than local prefill on D).
-   - If YES (`skip_prefill=True`): bypass Prefill entirely! Send straight to D.
-   - If NO (`skip_prefill=False`): pick the best Prefill pod whose `model_revision` strictly
-     matches the chosen Decode pod (Milestone 6 Lockstep Rollout invariant — never pair v1 P
-     with v2 D!), and attach `x-prefiller-host-port` so the Decode Routing Sidecar executes
-     the 2-phase `P (do_remote_decode=True, max_tokens=1) -> KVTransferParams -> D` handoff.
+Mirrors llm-d Router's `disagg-profile-handler` (decode stage always, prefill stage only if
+the prefill decider approves) and `prefix-based-pd-decider`:
+
+1. Pick the Decode pod FIRST: decode holds the request (and its KV) for the whole generation,
+   so its placement dominates TPOT and memory occupancy.
+2. Decider: disaggregate only if the prompt suffix NOT already cached on that decode pod is at
+   least `non_cached_tokens` long. Below that, the fixed cost of a second hop + KV transfer
+   exceeds the prefill work saved, so the decode pod prefills locally ("skip prefill").
+   (Upstream: one `nonCachedTokens` threshold. Extension here: the threshold may depend on
+   the KV transport, since a TCP transfer has a much higher crossover than RDMA.)
+3. Pick the Prefill pod with a strict revision filter equal to the decode pod's revision
+   (lockstep: never pair v1 prefill KV with a v2 decode pod), and tell the decode sidecar
+   where it is via `x-llm-d-prefiller-host-port`.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from llmd_lite.epp.kv_index import KVIndexBase
 from llmd_lite.epp.scorers import (
+    PodFilter,
     RevisionLockstepFilter,
     RoleFilter,
     SchedulerPipeline,
+    SchedulingContext,
 )
-from llmd_lite.protocol.hashing import estimate_tokens
 from llmd_lite.protocol.types import (
     HEADER_DECODE_POD,
     HEADER_PREFILL_POD,
     HEADER_PREFILLER_HOST_PORT,
-    ExtProcRequestArrival,
     ExtProcRouteDecision,
     PodRole,
     PodSnapshot,
@@ -40,47 +41,39 @@ from llmd_lite.protocol.types import (
 
 @dataclass
 class DisaggDeciderConfig:
-    # Skip remote prefill when Decode already caches >= this fraction of the prompt
-    cached_prefix_bypass_ratio: float = 0.70
-    # Skip remote prefill when uncached tokens are below this crossover threshold
-    # (transfer RTT > prefill compute savings for tiny prompts!)
-    min_uncached_tokens_rdma: int = 128
-    min_uncached_tokens_tcp: int = 512
+    non_cached_tokens: int = 128
+    # Optional per-transport override (project extension; upstream has a single threshold).
+    non_cached_tokens_by_transport: dict[str, int] = field(
+        default_factory=lambda: {"rdma": 128, "mlx_local": 128, "tcp": 512}
+    )
+    min_prompt_tokens: int = 0
 
 
 class DisaggDecider:
-    """Decides whether remote P -> D disaggregation beats direct local execution on Decode."""
+    """Decides whether remote prefill beats prefilling locally on the chosen decode pod."""
 
     def __init__(self, config: DisaggDeciderConfig | None = None) -> None:
         self.config = config or DisaggDeciderConfig()
+
+    def threshold(self, transport: str) -> int:
+        return self.config.non_cached_tokens_by_transport.get(transport, self.config.non_cached_tokens)
 
     def should_disaggregate(
         self,
         *,
         prompt_tokens: int,
-        decode_prefix_hit_ratio: float,
+        decode_cached_tokens: int,
         transport: str = "rdma",
     ) -> tuple[bool, str]:
-        if decode_prefix_hit_ratio >= self.config.cached_prefix_bypass_ratio:
-            return (
-                False,
-                f"skip_prefill: decode already caches {decode_prefix_hit_ratio:.0%} of prefix",
-            )
-        uncached = max(1, int(prompt_tokens * (1.0 - decode_prefix_hit_ratio)))
-        threshold = (
-            self.config.min_uncached_tokens_rdma
-            if transport in ("rdma", "mlx_local")
-            else self.config.min_uncached_tokens_tcp
-        )
+        threshold = self.threshold(transport)
+        if threshold <= 0:
+            return False, "skip_prefill: decider disabled (threshold 0)"
+        if prompt_tokens < self.config.min_prompt_tokens:
+            return False, f"skip_prefill: prompt {prompt_tokens} < {self.config.min_prompt_tokens}"
+        uncached = max(0, prompt_tokens - decode_cached_tokens)
         if uncached < threshold:
-            return (
-                False,
-                f"skip_prefill: {uncached} uncached tokens < {threshold} ({transport} crossover)",
-            )
-        return (
-            True,
-            f"disagg: {uncached} uncached tokens >= {threshold} ({transport})",
-        )
+            return False, f"skip_prefill: {uncached} uncached tokens < {threshold} ({transport})"
+        return True, f"disagg: {uncached} uncached tokens >= {threshold} ({transport})"
 
 
 class DisaggProfileHandler:
@@ -93,7 +86,9 @@ class DisaggProfileHandler:
         prefill_pipeline: SchedulerPipeline,
         kv_index: KVIndexBase,
         decider: DisaggDecider | None = None,
+        enforce_lockstep: bool = True,  # False only for the experiments/08 ablation
     ) -> None:
+        self.enforce_lockstep = enforce_lockstep
         self.decode_pipeline = decode_pipeline
         self.prefill_pipeline = prefill_pipeline
         self.kv_index = kv_index
@@ -101,15 +96,16 @@ class DisaggProfileHandler:
 
     def route(
         self,
-        request: ExtProcRequestArrival,
+        ctx: SchedulingContext,
         pods: list[PodSnapshot],
         *,
         queue_wait_ms: float = 0.0,
     ) -> ExtProcRouteDecision:
+        request = ctx.request
         # 1. Pick Decode pod FIRST
         decode_res = self.decode_pipeline.schedule(
             pods,
-            request,
+            ctx,
             extra_filters=[RoleFilter({PodRole.DECODE}), RevisionLockstepFilter()],
         )
         if decode_res is None:
@@ -122,15 +118,14 @@ class DisaggProfileHandler:
             )
 
         decode_pod = decode_res.pod
-        decode_match = decode_res.context.prefix_matches.get(
-            decode_pod.pod_id
-        ) or self.kv_index.match_prompt(decode_pod.pod_id, request.prompt)
-        prompt_tokens = max(1, estimate_tokens(request.prompt))
+        decode_match = ctx.match(self.kv_index, decode_pod)
+        # Speculative entries are a routing hint, not KV the decode pod can actually reuse.
+        cached_blocks = decode_match.matched_blocks - decode_match.speculative_matched
 
         # 2. Evaluate Decider: can we skip Prefill?
         use_remote_prefill, reason = self.decider.should_disaggregate(
-            prompt_tokens=prompt_tokens,
-            decode_prefix_hit_ratio=decode_match.hit_ratio,
+            prompt_tokens=ctx.prompt_tokens,
+            decode_cached_tokens=cached_blocks * ctx.prompt.block_size,
             transport=decode_pod.spec.transport,
         )
 
@@ -158,12 +153,10 @@ class DisaggProfileHandler:
             )
 
         # 3. Pick Prefill pod with STRICT RevisionLockstepFilter matching Decode's revision!
-        lockstep_filter = RevisionLockstepFilter(required_revision=decode_pod.spec.model_revision)
-        prefill_res = self.prefill_pipeline.schedule(
-            pods,
-            request,
-            extra_filters=[RoleFilter({PodRole.PREFILL}), lockstep_filter],
-        )
+        prefill_filters: list[PodFilter] = [RoleFilter({PodRole.PREFILL})]
+        if self.enforce_lockstep:
+            prefill_filters.append(RevisionLockstepFilter(required_revision=decode_pod.spec.model_revision))
+        prefill_res = self.prefill_pipeline.schedule(pods, ctx, extra_filters=prefill_filters)
         if prefill_res is None:
             return ExtProcRouteDecision(
                 request_id=request.request_id,
@@ -177,9 +170,7 @@ class DisaggProfileHandler:
             )
 
         prefill_pod = prefill_res.pod
-        prefill_match = prefill_res.context.prefix_matches.get(
-            prefill_pod.pod_id
-        ) or self.kv_index.match_prompt(prefill_pod.pod_id, request.prompt)
+        prefill_match = ctx.match(self.kv_index, prefill_pod)
 
         p_pred = prefill_res.context.predictions.get(prefill_pod.pod_id)
         d_pred = decode_res.context.predictions.get(decode_pod.pod_id)
