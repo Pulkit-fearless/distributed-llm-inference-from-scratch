@@ -132,12 +132,15 @@ for f in experiments/0*.py; do uv run python "$f"; done
 ```
 
 Verified highlights from a local run:
-- **Exp 01 (`01_routing_hotspotting.py`):** Prefix-only routing piles 100% of burst traffic onto 1 pod (`P90 TTFT = 1231ms`); Balanced Multi-Scorer spreads evenly (`25%` per pod, **`P90 TTFT = 301ms` — 4.1× faster**).
-- **Exp 02 (`02_flow_control_isolation.py`):** Proxy strips spoofed client headers; under a 14-request `BATCH` flood, `CRITICAL` achieves **4/4 success (0 shed)** while `BATCH` sheds cleanly (`429`) and DRR prevents noisy-tenant starvation.
-- **Exp 03 (`03_precise_kv_and_p2p.py`):** Independent `EPP-B` stays 100% synced via ZMQ Pod Discovery; GPU→CPU offload drops score from `1.00` to `0.86` while Approximate still hallucinates `1.00`; CPU-to-CPU P2P spillover cuts TTFT from **`18.7ms → 7.6ms` (2.5× faster)**.
-- **Exp 04 (`04_latency_predictor_hetero.py`):** Naive queue-depth routes heavy prompts to an idle `L40S` (`380.5ms TTFT`); Online Latency Predictor routes to a busy `H100` (**`173.5ms TTFT` — 2.2× faster**) and degrades gracefully to heuristic fallback when unavailable.
-- **Exp 05 (`05_pd_disaggregation.py`):** Disaggregating long prefills slashes Decode `P90 TPOT` from **`19.36ms → 8.56ms` (2.3× smoother)**, RDMA beats TCP by **17×** on 2048-token transfers, and `DisaggDecider` skips Prefill on both short and cached prompts.
-- **Exp 06 (`06_day2_ops_autoscaling_rollout_wide_ep.py`):** SLO autoscaler clamps spikes at `C=2.0` over a 45s MA; `DisaggregatedSet` completes a 50/50 `v1`/`v2` canary with **0 cross-revision violations**; `/v1/batches` pauses during interactive spikes and drains cleanly; Wide-EP routes to the optimal MoE expert DP rank.
+
+| Experiment | Focus | Baseline / Failure Mode | With `llmd-lite` | Impact |
+|---|---|---|---|---|
+| [`01_routing_hotspotting.py`](experiments/01_routing_hotspotting.py) | Prefix hot-spotting vs. balanced scoring | Prefix-only piles **100%** of burst onto 1 pod (`P90 TTFT = 1284.0 ms`) | Balanced Multi-Scorer spreads **25%** per pod (`P50 = 54.1 ms`, `P90 = 275.6 ms`) | **4.7× lower P90 TTFT**, zero hot-spotting |
+| [`02_flow_control_isolation.py`](experiments/02_flow_control_isolation.py) | Multi-tenant flow control & trust boundary | Spoofed client headers + `BATCH` flood starves interactive traffic | Proxy strips spoofed headers; `CRITICAL` **4/4 ok (0 shed)**, `BATCH` sheds (`12/14` → `429`), DRR protects polite tenant | **100% critical isolation** & fair tenant scheduling |
+| [`03_precise_kv_and_p2p.py`](experiments/03_precise_kv_and_p2p.py) | Precise ZMQ KV index, tiering & P2P pull | Approx LRU hallucinates `1.00` ghost hit after GPU→CPU eviction; cold spillover TTFT `17.6 ms` | Multi-EPP ZMQ sync (`1.00` GPU → `0.86` CPU offload) + CPU-to-CPU P2P pull (`7.4 ms` TTFT) | **2.4× faster spillover**, exact multi-EPP sync |
+| [`04_latency_predictor_hetero.py`](experiments/04_latency_predictor_hetero.py) | Online latency predictor & heterogeneous GPUs | Naive queue-depth routes heavy prompt to idle `L40S` (`TTFT = 380.5 ms`, `TPOT = 22.3 ms`) | Online GBDT routes to busy `H100` (`TTFT = 173.5 ms`, `TPOT = 7.1 ms`) + heuristic fallback on fault | **2.2× faster TTFT**, **3.1× faster TPOT** |
+| [`05_pd_disaggregation.py`](experiments/05_pd_disaggregation.py) | P/D disaggregation, sidecar & RDMA vs. TCP | Monolithic co-location stalls Decode (`P90 TPOT = 18.07 ms`); TCP transfer `111.9 ms` | P/D + RDMA (`P90 TPOT = 8.52 ms`, KV transfer `6.6 ms`) + `DisaggDecider` skips P on short & cached prompts | **2.1× smoother TPOT**, **17× faster RDMA vs. TCP** |
+| [`06_day2_ops_autoscaling_rollout_wide_ep.py`](experiments/06_day2_ops_autoscaling_rollout_wide_ep.py) | Day-2 ops: autoscaling, rollout, batch, Wide-EP | Unclamped scaling spikes, `v1 P ↔ v2 D` mismatch, unthrottled batch | SLO autoscaler (`C=2.0`, 45s MA), **0** cross-revision violations on 50/50 canary, gated `/v1/batches` (`6/6`), Wide-EP rank routing | **Safe Day-2 scaling, rollouts & MoE routing** |
 
 ### 3. Launch a Live Local Cluster (`--backend sim`)
 
